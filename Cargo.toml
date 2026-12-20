@@ -1,0 +1,107 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sm-core",
+    "crates/sm-vault",
+    "crates/sm-store",
+    "crates/sm-harnesses",
+    "crates/sm-sync",
+    "crates/sm-mcp",
+    "crates/sm-web",
+    "crates/sm-tui",
+    "crates/sm-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+sm-core = { path = "crates/sm-core", version = "0.1.0" }
+sm-vault = { path = "crates/sm-vault", version = "0.1.0" }
+sm-store = { path = "crates/sm-store", version = "0.1.0" }
+sm-harnesses = { path = "crates/sm-harnesses", version = "0.1.0" }
+sm-sync = { path = "crates/sm-sync", version = "0.1.0" }
+sm-mcp = { path = "crates/sm-mcp", version = "0.1.0" }
+sm-web = { path = "crates/sm-web", version = "0.1.0" }
+sm-tui = { path = "crates/sm-tui", version = "0.1.0" }
+
+# Error handling
+anyhow = "1"
+thiserror = "2"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = "0.8"
+toml_edit = "0.22"
+
+# Async & HTTP
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+http = "1"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["fs", "cors"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+
+# Web templates & markdown
+pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
+
+# Storage & VCS
+rusqlite = { version = "0.41", features = ["bundled", "backup", "fallible_uint"] }
+git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
+tar = "0.4"
+flate2 = "1"
+walkdir = "2"
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
+similar = "2"
+
+# CLI, TUI & i18n
+clap = { version = "4", features = ["derive", "env", "string"] }
+clap_complete = "4"
+ratatui = "0.29"
+crossterm = "0.29"
+unicode-width = "0.2"
+fluent-bundle = "0.16"
+unic-langid = "0.9"
+sys-locale = "0.3"
+dirs = "5"
+
+# Time, IDs, crypto, encoding
+jiff = { version = "0.2", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+getrandom = "0.3"
+subtle = "2"
+regex = "1"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# Testing
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 1

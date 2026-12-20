@@ -1,0 +1,17 @@
+[package]
+name = "sm-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+crossterm.workspace = true
+ratatui.workspace = true
+sm-core.workspace = true
+sm-store.workspace = true
+sm-vault.workspace = true
+unicode-width.workspace = true
+
+[lints]
+workspace = true

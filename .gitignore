@@ -1,0 +1,15 @@
+/target
+*.log
+.DS_Store
+Thumbs.db
+vault/
+data/
+backups/
+spool/
+auth-token
+*-token
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+.env

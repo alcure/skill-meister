@@ -1,0 +1,1155 @@
+//! Axum router wiring REST APIs, sync endpoints, SSR Web UI, security headers, and opt-in `/mcp`.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::extract::{Form, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sm_core::i18n::{I18n, Lang};
+use sm_core::model::{
+    ArtifactKind, ArtifactMeta, HarnessId, MachineInfo, Origin, SkillDelivery, Visibility,
+    now_rfc3339,
+};
+use sm_mcp::McpServer;
+use sm_store::{ArtifactFilter, Store};
+use sm_sync::{
+    EventsBatchRequest, OutcomesBatchRequest, PullRequest, PullResponse, PushBundle, PushRequest,
+    apply_server_push, build_manifest, resolve_conflict,
+};
+use sm_vault::{GitHubSpec, Vault, check_upstream, import_github_repo};
+
+use crate::views;
+
+const STYLE_CSS: &str = include_str!("../assets/style.css");
+const EDITOR_JS: &str = include_str!("../assets/editor.js");
+const SESSION_COOKIE: &str = "sm_session";
+const LANG_COOKIE: &str = "sm_lang";
+
+/// Shared application state for the Axum server.
+#[derive(Clone)]
+pub struct AppState {
+    /// Vault handle.
+    pub vault: Vault,
+    /// SQLite store handle.
+    pub store: Store,
+    /// Server machine name used for Git commit attribution.
+    pub machine_name: String,
+    /// Server machine ID.
+    pub machine_id: String,
+    /// Home directory path (for local drift inspection via MCP).
+    pub home_dir: PathBuf,
+    /// Cold-skill threshold in days.
+    pub cold_days: u64,
+    /// Whether `/mcp` endpoint is enabled.
+    pub enable_mcp: bool,
+    /// Default fallback language.
+    pub default_lang: Lang,
+    /// Optional MCP handler.
+    pub mcp: Arc<McpServer>,
+}
+
+/// Builds the complete Axum [`Router`].
+pub fn build_router(state: AppState) -> Router {
+    let mut r = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/static/style.css", get(serve_css))
+        .route("/static/editor.js", get(serve_js))
+        .route("/login", get(login_get).post(login_post))
+        .route("/logout", post(logout_post))
+        .route("/lang/{code}", get(set_lang))
+        // Web UI routes
+        .route("/", get(dashboard_get))
+        .route("/catalog", get(catalog_get))
+        .route("/catalog/check-updates", post(catalog_check_updates))
+        .route("/artifact/{kind}/{id}", get(artifact_get))
+        .route("/artifact/{kind}/{id}/save", post(artifact_save))
+        .route("/artifact/{kind}/{id}/meta", post(artifact_meta_save))
+        .route("/artifact/{kind}/{id}/new-file", post(artifact_new_file))
+        .route("/artifact/{kind}/{id}/rollback", post(artifact_rollback))
+        .route("/artifact/{kind}/{id}/delivery", post(artifact_delivery))
+        .route("/import", get(import_get))
+        .route("/import/github", post(import_github_post))
+        .route("/import/new", post(import_new_post))
+        .route("/conflicts", get(conflicts_get))
+        .route("/conflicts/{id}/resolve", post(conflicts_resolve))
+        .route("/machines", get(machines_get))
+        .route("/machines/tokens", post(machines_create_token))
+        .route("/machines/tokens/{id}/revoke", post(machines_revoke_token))
+        .route("/telemetry", get(telemetry_get))
+        // JSON API routes
+        .route("/api/v1/healthz", get(healthz))
+        .route("/api/v1/sync/manifest", get(api_manifest))
+        .route("/api/v1/sync/push", post(api_push))
+        .route("/api/v1/sync/pull", post(api_pull))
+        .route("/api/v1/events/batch", post(api_events_batch))
+        .route("/api/v1/outcomes/batch", post(api_outcomes_batch))
+        .route("/api/v1/machines/heartbeat", post(api_heartbeat))
+        .route("/api/v1/machines", get(api_machines))
+        .route("/api/v1/usage", get(api_usage))
+        .route("/api/v1/catalog", get(api_catalog))
+        .route("/api/v1/conflicts", get(api_conflicts))
+        .route("/api/v1/preview", post(api_preview));
+
+    if state.enable_mcp {
+        r = r.route("/mcp", post(mcp_http_post));
+    }
+
+    r.with_state(state)
+}
+
+fn sec_headers(mut resp: Response) -> Response {
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'",
+        ),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    resp
+}
+
+fn html_resp(body: String) -> Response {
+    sec_headers(Html(body).into_response())
+}
+
+fn i18n_for(state: &AppState, headers: &HeaderMap) -> I18n {
+    if let Some(code) = cookie_value(headers, LANG_COOKIE) {
+        return I18n::new(Lang::from_tag(&code));
+    }
+    if let Some(accept) = headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+    {
+        return I18n::new(Lang::from_tag(accept));
+    }
+    I18n::new(state.default_lang)
+}
+
+fn cookie_value(headers: &HeaderMap, key: &str) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let trimmed = part.trim();
+        if let Some(val) = trimmed.strip_prefix(&format!("{key}=")) {
+            return Some(val.to_owned());
+        }
+    }
+    None
+}
+
+fn extract_auth_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        && let Some(tok) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+    {
+        return Some(tok.trim().to_owned());
+    }
+    cookie_value(headers, SESSION_COOKIE)
+}
+
+fn require_api_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<sm_store::ApiTokenInfo, Response> {
+    let Some(tok) = extract_auth_token(headers) else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"unauthorized"})),
+        )
+            .into_response());
+    };
+    match state.store.verify_token(&tok) {
+        Ok(Some(info)) => Ok(info),
+        _ => Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"invalid_token"})),
+        )
+            .into_response()),
+    }
+}
+
+fn require_web_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<sm_store::ApiTokenInfo, Response> {
+    let Some(tok) = extract_auth_token(headers) else {
+        return Err(Redirect::to("/login").into_response());
+    };
+    match state.store.verify_token(&tok) {
+        Ok(Some(info)) => Ok(info),
+        _ => Err(Redirect::to("/login").into_response()),
+    }
+}
+
+fn require_same_origin(headers: &HeaderMap) -> Result<(), Response> {
+    if headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"))
+    {
+        return Err((StatusCode::FORBIDDEN, "cross-site request rejected").into_response());
+    }
+    Ok(())
+}
+
+fn safe_relative_referer(headers: &HeaderMap) -> String {
+    let Some(raw) = headers.get(header::REFERER).and_then(|v| v.to_str().ok()) else {
+        return "/".to_owned();
+    };
+    if raw.starts_with('/') && !raw.starts_with("//") {
+        return raw.to_owned();
+    }
+    if let Some(idx) = raw.find("://")
+        && let Some(slash) = raw[idx + 3..].find('/')
+    {
+        let path = &raw[idx + 3 + slash..];
+        if path.starts_with('/') && !path.starts_with("//") {
+            return path.to_owned();
+        }
+    }
+    "/".to_owned()
+}
+
+async fn healthz() -> impl IntoResponse {
+    Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") }))
+}
+
+async fn serve_css() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        STYLE_CSS,
+    )
+}
+
+async fn serve_js() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        EDITOR_JS,
+    )
+}
+
+async fn login_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let i18n = i18n_for(&state, &headers);
+    html_resp(views::login_page(&i18n, None))
+}
+
+#[derive(Deserialize)]
+struct LoginForm {
+    token: String,
+}
+
+async fn login_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<LoginForm>,
+) -> Response {
+    let i18n = i18n_for(&state, &headers);
+    match state.store.verify_token(&form.token) {
+        Ok(Some(_)) => {
+            let cookie = format!(
+                "{SESSION_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax",
+                form.token.trim()
+            );
+            let mut resp = Redirect::to("/").into_response();
+            if let Ok(val) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().insert(header::SET_COOKIE, val);
+            }
+            sec_headers(resp)
+        }
+        _ => html_resp(views::login_page(&i18n, Some("Invalid or revoked token"))),
+    }
+}
+
+async fn logout_post() -> Response {
+    let mut resp = Redirect::to("/login").into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static("sm_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"),
+    );
+    resp
+}
+
+async fn set_lang(Path(code): Path<String>, headers: HeaderMap) -> Response {
+    let lang = Lang::from_tag(&code);
+    let back = headers
+        .get(header::REFERER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|u| {
+            u.find("://")
+                .and_then(|i| u[i + 3..].find('/').map(|j| &u[i + 3 + j..]))
+        })
+        .unwrap_or("/");
+    let mut resp = Redirect::to(back).into_response();
+    let cookie = format!("{LANG_COOKIE}={}; Path=/; SameSite=Lax", lang.code());
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    resp
+}
+
+async fn dashboard_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    let i18n = i18n_for(&state, &headers);
+    let stats = state
+        .store
+        .dashboard_stats(state.cold_days)
+        .unwrap_or_default();
+    let budgets = state.store.harness_token_budgets().unwrap_or_default();
+    let all = state
+        .store
+        .list_artifacts(&ArtifactFilter::default(), state.cold_days)
+        .unwrap_or_default();
+    let cold: Vec<_> = all.into_iter().filter(|r| r.is_cold).collect();
+    let top = state.store.usage_summary().unwrap_or_default();
+    let by_h = state.store.usage_by_harness().unwrap_or_default();
+    let machines = state.store.list_machines().unwrap_or_default();
+    html_resp(views::dashboard_page(
+        &i18n, &stats, &budgets, &cold, &top, &by_h, &machines,
+    ))
+}
+
+#[derive(Deserialize)]
+struct CatalogQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    delivery: String,
+}
+
+async fn catalog_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<CatalogQuery>,
+) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    let i18n = i18n_for(&state, &headers);
+    let filter = ArtifactFilter {
+        query: (!q.q.trim().is_empty()).then(|| q.q.trim().to_owned()),
+        kind: q.kind.parse::<ArtifactKind>().ok(),
+        delivery: match q.delivery.as_str() {
+            "native" => Some(SkillDelivery::Native),
+            "on_demand" => Some(SkillDelivery::OnDemand),
+            _ => None,
+        },
+        ..Default::default()
+    };
+    let rows = state
+        .store
+        .list_artifacts(&filter, state.cold_days)
+        .unwrap_or_default();
+    html_resp(views::catalog_page(
+        &i18n,
+        &rows,
+        &q.q,
+        &q.kind,
+        &q.delivery,
+    ))
+}
+
+async fn catalog_check_updates(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    if let Ok(artifacts) = state.vault.list_artifacts() {
+        for m in artifacts {
+            if matches!(m.origin, Origin::GitRepo { .. }) {
+                let _ = check_upstream(&state.vault, &m).await;
+            }
+        }
+        let _ = state.store.rebuild_from_vault(&state.vault);
+    }
+    Redirect::to("/catalog").into_response()
+}
+
+#[derive(Deserialize)]
+struct FileQuery {
+    file: Option<String>,
+    saved: Option<String>,
+}
+
+async fn artifact_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((kind_s, id)): Path<(String, String)>,
+    Query(q): Query<FileQuery>,
+) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    let i18n = i18n_for(&state, &headers);
+    let Ok(kind) = kind_s.parse::<ArtifactKind>() else {
+        return (StatusCode::NOT_FOUND, "unknown kind").into_response();
+    };
+    let all = state
+        .store
+        .list_artifacts(
+            &ArtifactFilter {
+                kind: Some(kind),
+                ..Default::default()
+            },
+            state.cold_days,
+        )
+        .unwrap_or_default();
+    let Some(row) = all.into_iter().find(|r| r.meta.id == id) else {
+        return (StatusCode::NOT_FOUND, "artifact not found").into_response();
+    };
+    let files = state.vault.list_bundle_files(kind, &id).unwrap_or_default();
+    let active_file = q
+        .file
+        .filter(|f| files.contains(f))
+        .or_else(|| files.iter().find(|f| *f == "SKILL.md").cloned())
+        .or_else(|| files.first().cloned())
+        .unwrap_or_else(|| "SKILL.md".to_owned());
+    let content = state
+        .vault
+        .read_bundle_file(kind, &id, &active_file)
+        .unwrap_or_default();
+    let history = state
+        .vault
+        .git_history(Some((kind, &id)), 20)
+        .unwrap_or_default();
+    let notice = q.saved.as_deref().map(|_| i18n.t("label-editor-saved"));
+    html_resp(views::editor_page(
+        &i18n,
+        &row,
+        &files,
+        &active_file,
+        &content,
+        &history,
+        notice.as_deref(),
+    ))
+}
+
+#[derive(Deserialize)]
+struct SaveFileForm {
+    file: String,
+    content: String,
+}
+
+async fn artifact_save(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((kind_s, id)): Path<(String, String)>,
+    Form(form): Form<SaveFileForm>,
+) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    if let Err(r) = require_same_origin(&headers) {
+        return r;
+    }
+    let Ok(kind) = kind_s.parse::<ArtifactKind>() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if let Ok(meta) =
+        state
+            .vault
+            .save_bundle_file(kind, &id, &form.file, &form.content, &state.machine_name)
+    {
+        let _ = state.store.upsert_artifact_from_vault(&state.vault, &meta);
+    }
+    Redirect::to(&format!(
+        "/artifact/{kind_s}/{id}?file={}&saved=1",
+        form.file
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct NewFileForm {
+    file: String,
+}
+
+async fn artifact_new_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((kind_s, id)): Path<(String, String)>,
+    Form(form): Form<NewFileForm>,
+) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    let Ok(kind) = kind_s.parse::<ArtifactKind>() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if let Ok(meta) = state
+        .vault
+        .save_bundle_file(kind, &id, &form.file, "", &state.machine_name)
+    {
+        let _ = state.store.upsert_artifact_from_vault(&state.vault, &meta);
+    }
+    Redirect::to(&format!("/artifact/{kind_s}/{id}?file={}", form.file)).into_response()
+}
+
+#[derive(Deserialize)]
+struct RollbackForm {
+    commit: String,
+}
+
+async fn artifact_rollback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((kind_s, id)): Path<(String, String)>,
+    Form(form): Form<RollbackForm>,
+) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    if let Err(r) = require_same_origin(&headers) {
+        return r;
+    }
+    let Ok(kind) = kind_s.parse::<ArtifactKind>() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if let Ok(meta) = state
+        .vault
+        .rollback_artifact(kind, &id, &form.commit, &state.machine_name)
+    {
+        let _ = state.store.upsert_artifact_from_vault(&state.vault, &meta);
+    }
+    Redirect::to(&format!("/artifact/{kind_s}/{id}?saved=1")).into_response()
+}
+
+#[derive(Deserialize)]
+struct DeliveryForm {
+    delivery: String,
+}
+
+async fn artifact_delivery(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((kind_s, id)): Path<(String, String)>,
+    Form(form): Form<DeliveryForm>,
+) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    if let Err(r) = require_same_origin(&headers) {
+        return r;
+    }
+    let Ok(kind) = kind_s.parse::<ArtifactKind>() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if let Ok(mut meta) = state.vault.load_meta(kind, &id) {
+        meta.delivery = if form.delivery == "on_demand" {
+            SkillDelivery::OnDemand
+        } else {
+            SkillDelivery::Native
+        };
+        meta.base_revision = meta.revision;
+        meta.revision += 1;
+        meta.updated_at = now_rfc3339();
+        meta.updated_by_machine = state.machine_name.clone();
+        if let Ok(saved) = state.vault.save_meta(meta, &format!("set delivery {id}")) {
+            let _ = state.store.upsert_artifact_from_vault(&state.vault, &saved);
+        }
+    }
+    Redirect::to(&safe_relative_referer(&headers)).into_response()
+}
+
+async fn artifact_meta_save(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((kind_s, id)): Path<(String, String)>,
+    raw: axum::body::Bytes,
+) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    if let Err(r) = require_same_origin(&headers) {
+        return r;
+    }
+    let Ok(kind) = kind_s.parse::<ArtifactKind>() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(mut meta) = state.vault.load_meta(kind, &id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut clients = Vec::new();
+    let pairs = form_urlencoded_parse(&raw);
+    for (k, v) in pairs {
+        match k.as_str() {
+            "collection" if !v.trim().is_empty() => meta.collection = v.trim().to_owned(),
+            "delivery" => {
+                meta.delivery = if v == "on_demand" {
+                    SkillDelivery::OnDemand
+                } else {
+                    SkillDelivery::Native
+                };
+            }
+            "visibility" => {
+                meta.visibility = match v.as_str() {
+                    "public" => Visibility::Public,
+                    "team" => Visibility::Team,
+                    _ => Visibility::Private,
+                };
+            }
+            "license" => {
+                meta.license = (!v.trim().is_empty()).then(|| v.trim().to_owned());
+            }
+            "clients" => {
+                if let Ok(h) = v.parse::<HarnessId>() {
+                    clients.push(h);
+                }
+            }
+            _ => {}
+        }
+    }
+    meta.clients = if clients.len() == HarnessId::ALL.len() || clients.is_empty() {
+        None
+    } else {
+        Some(clients)
+    };
+    meta.base_revision = meta.revision;
+    meta.revision += 1;
+    meta.updated_at = now_rfc3339();
+    meta.updated_by_machine = state.machine_name.clone();
+    if let Ok(saved) = state
+        .vault
+        .save_meta(meta, &format!("update meta {kind}:{id}"))
+    {
+        let _ = state.store.upsert_artifact_from_vault(&state.vault, &saved);
+    }
+    Redirect::to(&format!("/artifact/{kind_s}/{id}?saved=1")).into_response()
+}
+
+fn form_urlencoded_parse(raw: &[u8]) -> Vec<(String, String)> {
+    let text = String::from_utf8_lossy(raw);
+    text.split('&')
+        .filter(|p| !p.is_empty())
+        .map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (percent_decode(k), percent_decode(v))
+        })
+        .collect()
+}
+
+fn percent_decode(input: &str) -> String {
+    let mut bytes = Vec::with_capacity(input.len());
+    let b = input.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => {
+                bytes.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < b.len() => {
+                if let (Some(h), Some(l)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                    bytes.push((h << 4) | l);
+                    i += 3;
+                } else {
+                    bytes.push(b[i]);
+                    i += 1;
+                }
+            }
+            c => {
+                bytes.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+const fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+async fn import_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    let i18n = i18n_for(&state, &headers);
+    html_resp(views::import_page(&i18n, None))
+}
+
+#[derive(Deserialize)]
+struct ImportGithubForm {
+    url: String,
+    collection: String,
+}
+
+async fn import_github_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<ImportGithubForm>,
+) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    let msg = match GitHubSpec::parse(&form.url) {
+        Ok(spec) => match import_github_repo(
+            &state.vault,
+            &spec,
+            &form.collection,
+            Visibility::Private,
+            None,
+            &state.machine_name,
+            None,
+        )
+        .await
+        {
+            Ok(list) => {
+                for m in &list {
+                    let _ = state.store.upsert_artifact_from_vault(&state.vault, m);
+                }
+                format!("Imported {} skill(s).", list.len())
+            }
+            Err(e) => format!("Import failed: {e}"),
+        },
+        Err(e) => format!("Invalid URL: {e}"),
+    };
+    let i18n = i18n_for(&state, &headers);
+    html_resp(views::import_page(&i18n, Some(&msg)))
+}
+
+#[derive(Deserialize)]
+struct NewArtifactForm {
+    id: String,
+    kind: String,
+    collection: String,
+    description: String,
+}
+
+async fn import_new_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<NewArtifactForm>,
+) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    let kind = form
+        .kind
+        .parse::<ArtifactKind>()
+        .unwrap_or(ArtifactKind::Skill);
+    let id = form.id.trim().to_ascii_lowercase();
+    let filename = if kind == ArtifactKind::Skill {
+        "SKILL.md"
+    } else {
+        "content.md"
+    };
+    let body = format!(
+        "---\nname: {id}\ndescription: \"{}\"\n---\n\n# {id}\n\n",
+        form.description.replace('"', "\\\"")
+    );
+    let meta = ArtifactMeta {
+        id: id.clone(),
+        kind,
+        name: id.clone(),
+        description: form.description,
+        collection: form.collection,
+        tags: Vec::new(),
+        clients: None,
+        os: None,
+        delivery: SkillDelivery::Native,
+        visibility: Visibility::Private,
+        license: None,
+        origin: Origin::Local,
+        destination: None,
+        gate_scope: None,
+        legal_gate: false,
+        windows_source: None,
+        windows_launcher: None,
+        installed_key: None,
+        omp_group: None,
+        content_hash: String::new(),
+        revision: 1,
+        base_revision: 0,
+        updated_at: now_rfc3339(),
+        updated_by_machine: state.machine_name.clone(),
+    };
+    let files = BTreeMap::from([(filename.to_owned(), (body.into_bytes(), false))]);
+    if let Ok(saved) =
+        state
+            .vault
+            .write_artifact_files(meta, &files, &format!("create {kind}:{id}"))
+    {
+        let _ = state.store.upsert_artifact_from_vault(&state.vault, &saved);
+    }
+    Redirect::to(&format!("/artifact/{}/{}", kind.as_str(), id)).into_response()
+}
+
+async fn conflicts_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    let i18n = i18n_for(&state, &headers);
+    let conflicts = state.store.list_conflicts(true).unwrap_or_default();
+    html_resp(views::conflicts_page(&i18n, &conflicts))
+}
+
+#[derive(Deserialize)]
+struct ResolveForm {
+    resolution: String,
+}
+
+async fn conflicts_resolve(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<ResolveForm>,
+) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    let _ = resolve_conflict(
+        &state.vault,
+        &state.store,
+        &id,
+        &form.resolution,
+        &state.machine_name,
+    );
+    Redirect::to("/conflicts").into_response()
+}
+
+async fn machines_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    let i18n = i18n_for(&state, &headers);
+    let machines = state.store.list_machines().unwrap_or_default();
+    let tokens = state.store.list_tokens().unwrap_or_default();
+    html_resp(views::machines_page(&i18n, &machines, &tokens, None))
+}
+
+#[derive(Deserialize)]
+struct CreateTokenForm {
+    label: String,
+    role: String,
+}
+
+async fn machines_create_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<CreateTokenForm>,
+) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    let i18n = i18n_for(&state, &headers);
+    let minted = state
+        .store
+        .create_token(form.label.trim(), form.role.trim())
+        .ok()
+        .map(|(_, tok)| tok);
+    let machines = state.store.list_machines().unwrap_or_default();
+    let tokens = state.store.list_tokens().unwrap_or_default();
+    html_resp(views::machines_page(
+        &i18n,
+        &machines,
+        &tokens,
+        minted.as_deref(),
+    ))
+}
+
+async fn machines_revoke_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    let _ = state.store.revoke_token(&id);
+    Redirect::to("/machines").into_response()
+}
+
+async fn telemetry_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    let i18n = i18n_for(&state, &headers);
+    let sum = state.store.outcome_summary(90).unwrap_or_default();
+    html_resp(views::telemetry_page(&i18n, &sum))
+}
+
+// --- JSON API Endpoints ---
+
+async fn api_manifest(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_api_auth(&state, &headers) {
+        return r;
+    }
+    match build_manifest(&state.vault) {
+        Ok(m) => Json(m).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_push(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<PushRequest>,
+) -> Response {
+    if let Err(r) = require_api_auth(&state, &headers) {
+        return r;
+    }
+    match apply_server_push(&state.vault, &state.store, &req) {
+        Ok(r) => Json(r).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_pull(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<PullRequest>,
+) -> Response {
+    if let Err(r) = require_api_auth(&state, &headers) {
+        return r;
+    }
+    let mut bundles = Vec::new();
+    for key in req.keys {
+        if let Ok(meta) = state.vault.load_meta(key.kind, &key.id)
+            && let Ok(payload_b64) = state.vault.pack_artifact_b64(key.kind, &key.id)
+        {
+            bundles.push(PushBundle { meta, payload_b64 });
+        }
+    }
+    let tombstones = state
+        .vault
+        .load_manifest()
+        .map(|m| m.tombstones)
+        .unwrap_or_default();
+    Json(PullResponse {
+        bundles,
+        tombstones,
+    })
+    .into_response()
+}
+
+async fn api_events_batch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<EventsBatchRequest>,
+) -> Response {
+    if let Err(r) = require_api_auth(&state, &headers) {
+        return r;
+    }
+    match state.store.record_usage_batch(&req.events) {
+        Ok(inserted) => Json(json!({ "inserted": inserted })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_outcomes_batch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<OutcomesBatchRequest>,
+) -> Response {
+    if let Err(r) = require_api_auth(&state, &headers) {
+        return r;
+    }
+    let o = state.store.record_outcome_batch(&req.outcomes).unwrap_or(0);
+    let e = state
+        .store
+        .record_experiment_batch(&req.experiments)
+        .unwrap_or(0);
+    Json(json!({ "outcomes_inserted": o, "experiments_inserted": e })).into_response()
+}
+
+async fn api_heartbeat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut info): Json<MachineInfo>,
+) -> Response {
+    if let Err(r) = require_api_auth(&state, &headers) {
+        return r;
+    }
+    info.last_seen_at = now_rfc3339();
+    match state.store.upsert_machine(&info) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_machines(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_api_auth(&state, &headers) {
+        return r;
+    }
+    Json(state.store.list_machines().unwrap_or_default()).into_response()
+}
+
+async fn api_usage(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_api_auth(&state, &headers) {
+        return r;
+    }
+    Json(json!({
+        "stats": state.store.dashboard_stats(state.cold_days).unwrap_or_default(),
+        "skills": state.store.usage_summary().unwrap_or_default(),
+        "by_harness": state.store.usage_by_harness().unwrap_or_default(),
+        "budgets": state.store.harness_token_budgets().unwrap_or_default(),
+    }))
+    .into_response()
+}
+
+async fn api_catalog(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_api_auth(&state, &headers) {
+        return r;
+    }
+    let rows = state
+        .store
+        .list_artifacts(&ArtifactFilter::default(), state.cold_days)
+        .unwrap_or_default();
+    Json(rows).into_response()
+}
+
+async fn api_conflicts(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_api_auth(&state, &headers) {
+        return r;
+    }
+    Json(state.store.list_conflicts(true).unwrap_or_default()).into_response()
+}
+
+#[derive(Deserialize)]
+struct PreviewRequest {
+    content: String,
+}
+
+async fn api_preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<PreviewRequest>,
+) -> Response {
+    if let Err(r) = require_api_auth(&state, &headers) {
+        return r;
+    }
+    Json(json!({ "html": views::render_markdown(&req.content) })).into_response()
+}
+
+async fn mcp_http_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(msg): Json<Value>,
+) -> Response {
+    if let Err(r) = require_api_auth(&state, &headers) {
+        return r;
+    }
+    match state.mcp.handle_message(&msg, &state.home_dir).await {
+        Some(resp) => Json(resp).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use http::Request;
+    use tempfile::TempDir;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn web_auth_gate_and_dashboard_render_both_locales() {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::open_or_init(dir.path().join("vault")).unwrap();
+        vault.ensure_builtin_skill().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        store.rebuild_from_vault(&vault).unwrap();
+        let (_, token) = store.create_token("admin", "admin").unwrap();
+
+        let state = AppState {
+            mcp: Arc::new(McpServer::new(
+                vault.clone(),
+                store.clone(),
+                "m1".to_owned(),
+                "srv".to_owned(),
+            )),
+            vault,
+            store,
+            machine_name: "srv".to_owned(),
+            machine_id: "m1".to_owned(),
+            home_dir: dir.path().to_path_buf(),
+            cold_days: 30,
+            enable_mcp: true,
+            default_lang: Lang::En,
+        };
+        let app = build_router(state);
+
+        let hz = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hz.status(), StatusCode::OK);
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/usage")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let dash_pt = app
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::ACCEPT_LANGUAGE, "pt-BR")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dash_pt.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(dash_pt.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let html = String::from_utf8_lossy(&bytes);
+        assert!(html.contains("Painel"));
+    }
+}

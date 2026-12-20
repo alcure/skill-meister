@@ -1,0 +1,580 @@
+//! Sync HTTP client, spool drainer, and conflict resolution engine.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use reqwest::Client;
+use sm_core::AppConfig;
+use sm_core::model::{
+    ArtifactKind, ConflictKind, ConflictRecord, MachineInfo, OsTarget, now_rfc3339,
+};
+use sm_harnesses::{detect_installed_harnesses, read_spool_batch, remove_spool_files};
+use sm_store::Store;
+use sm_vault::Vault;
+use uuid::Uuid;
+
+use crate::SyncError;
+use crate::protocol::{
+    ArtifactKey, EventsBatchRequest, ManifestEntry, PullRequest, PullResponse, PushBundle,
+    PushRequest, PushResponse, SyncManifest, SyncReport,
+};
+
+const DRAIN_BATCH_SIZE: usize = 256;
+
+/// HTTP client communicating with a remote Skill Meister VPS server.
+#[derive(Clone, Debug)]
+pub struct SyncClient {
+    base_url: String,
+    token: String,
+    http: Client,
+}
+
+impl SyncClient {
+    /// Builds a [`SyncClient`] from `AppConfig`, returning `Ok(None)` in standalone mode.
+    ///
+    /// # Errors
+    /// Returns [`SyncError`] if the server URL is set but the token file is missing/unreadable.
+    pub fn from_config(cfg: &AppConfig) -> Result<Option<Self>, SyncError> {
+        let Some(ref url) = cfg.sync.server_url else {
+            return Ok(None);
+        };
+        let url = url.trim().trim_end_matches('/').to_owned();
+        if url.is_empty() {
+            return Ok(None);
+        }
+        let token_path = cfg.token_path();
+        let token = fs::read_to_string(&token_path).map_err(|e| {
+            SyncError::Config(format!(
+                "failed to read auth token at {}: {e}",
+                token_path.display()
+            ))
+        })?;
+        let token = token.trim().to_owned();
+        if token.is_empty() {
+            return Err(SyncError::Config(format!(
+                "auth token file {} is empty",
+                token_path.display()
+            )));
+        }
+        let http = Client::builder().timeout(Duration::from_secs(60)).build()?;
+        Ok(Some(Self {
+            base_url: url,
+            token,
+            http,
+        }))
+    }
+
+    /// Creates a client explicitly from URL and token (used in tests and `mcp-bridge`).
+    ///
+    /// # Errors
+    /// Returns [`SyncError::Http`] if HTTP client construction fails.
+    pub fn new(base_url: &str, token: &str) -> Result<Self, SyncError> {
+        let http = Client::builder().timeout(Duration::from_secs(60)).build()?;
+        Ok(Self {
+            base_url: base_url.trim().trim_end_matches('/').to_owned(),
+            token: token.trim().to_owned(),
+            http,
+        })
+    }
+
+    /// Base URL configured on this client.
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Checks server `/healthz`.
+    ///
+    /// # Errors
+    /// Returns [`SyncError`] if unreachable or non-2xx.
+    pub async fn healthz(&self) -> Result<(), SyncError> {
+        let resp = self
+            .http
+            .get(format!("{}/healthz", self.base_url))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(SyncError::RemoteStatus {
+                status: resp.status().as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Fetches the remote server's catalog manifest.
+    ///
+    /// # Errors
+    /// Returns [`SyncError`] on transport or HTTP errors.
+    pub async fn fetch_manifest(&self) -> Result<SyncManifest, SyncError> {
+        let resp = self
+            .http
+            .get(format!("{}/api/v1/sync/manifest", self.base_url))
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+        check_json(resp).await
+    }
+
+    /// Pushes bundles and tombstones to the server.
+    ///
+    /// # Errors
+    /// Returns [`SyncError`] on transport or HTTP errors.
+    pub async fn push(&self, req: &PushRequest) -> Result<PushResponse, SyncError> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/sync/push", self.base_url))
+            .bearer_auth(&self.token)
+            .json(req)
+            .send()
+            .await?;
+        check_json(resp).await
+    }
+
+    /// Pulls requested bundles from the server.
+    ///
+    /// # Errors
+    /// Returns [`SyncError`] on transport or HTTP errors.
+    pub async fn pull(&self, req: &PullRequest) -> Result<PullResponse, SyncError> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/sync/pull", self.base_url))
+            .bearer_auth(&self.token)
+            .json(req)
+            .send()
+            .await?;
+        check_json(resp).await
+    }
+
+    /// Uploads a batch of usage events idempotently.
+    ///
+    /// # Errors
+    /// Returns [`SyncError`] on transport or HTTP errors (including `429`).
+    pub async fn send_events(&self, req: &EventsBatchRequest) -> Result<usize, SyncError> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/events/batch", self.base_url))
+            .bearer_auth(&self.token)
+            .json(req)
+            .send()
+            .await?;
+        let val: serde_json::Value = check_json(resp).await?;
+        Ok(val.get("inserted").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+    }
+
+    /// Uploads a batch of outcome and experiment records idempotently.
+    ///
+    /// # Errors
+    /// Returns [`SyncError`] on transport or HTTP errors.
+    pub async fn send_outcomes(
+        &self,
+        req: &crate::protocol::OutcomesBatchRequest,
+    ) -> Result<usize, SyncError> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/outcomes/batch", self.base_url))
+            .bearer_auth(&self.token)
+            .json(req)
+            .send()
+            .await?;
+        let val: serde_json::Value = check_json(resp).await?;
+        let o = val
+            .get("outcomes_inserted")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let e = val
+            .get("experiments_inserted")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        Ok((o + e) as usize)
+    }
+
+    /// Sends a heartbeat describing this machine and its detected harnesses.
+    ///
+    /// # Errors
+    /// Returns [`SyncError`] on transport or HTTP errors.
+    pub async fn heartbeat(&self, info: &MachineInfo) -> Result<(), SyncError> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/machines/heartbeat", self.base_url))
+            .bearer_auth(&self.token)
+            .json(info)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(SyncError::RemoteStatus {
+                status: resp.status().as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Performs a raw authenticated JSON-RPC call against `/mcp` (used by `mcp-bridge`).
+    ///
+    /// # Errors
+    /// Returns [`SyncError`] on transport or HTTP errors.
+    pub async fn mcp_call(&self, body: &serde_json::Value) -> Result<serde_json::Value, SyncError> {
+        let resp = self
+            .http
+            .post(format!("{}/mcp", self.base_url))
+            .bearer_auth(&self.token)
+            .json(body)
+            .send()
+            .await?;
+        check_json(resp).await
+    }
+}
+
+/// Drains local spool files into `store` (and optionally to the remote VPS server).
+///
+/// # Errors
+/// Returns [`SyncError`] on spool or store errors. HTTP 429 leaves files spooled for retry.
+pub async fn drain_spool_to_local(
+    spool_dir: &Path,
+    store: &Store,
+    client: Option<&SyncClient>,
+) -> Result<usize, SyncError> {
+    let mut total = 0usize;
+    loop {
+        let (paths, events) = read_spool_batch(spool_dir, DRAIN_BATCH_SIZE)?;
+        if events.is_empty() {
+            break;
+        }
+        store.record_usage_batch(&events)?;
+        if let Some(c) = client {
+            match c.send_events(&EventsBatchRequest { events }).await {
+                Ok(_) => {
+                    remove_spool_files(&paths);
+                    total += paths.len();
+                }
+                Err(SyncError::RemoteStatus { status: 429, .. }) => break,
+                Err(_) => break,
+            }
+        } else {
+            remove_spool_files(&paths);
+            total += paths.len();
+        }
+        if paths.len() < DRAIN_BATCH_SIZE {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+/// Executes a full bidirectional sync between local `vault`/`store` and remote `client`.
+///
+/// # Errors
+/// Returns [`SyncError`] on network, Vault, or SQLite errors.
+pub async fn sync_vault_with_server(
+    vault: &Vault,
+    store: &Store,
+    client: &SyncClient,
+    cfg: &AppConfig,
+    home: &Path,
+) -> Result<SyncReport, SyncError> {
+    let mut report = SyncReport {
+        events_drained: drain_spool_to_local(&cfg.spool_dir(), store, Some(client)).await?,
+        ..Default::default()
+    };
+
+    let remote_manifest = client.fetch_manifest().await?;
+    let local_manifest = crate::build_manifest(vault)?;
+    let local_map: BTreeMap<(ArtifactKind, String), &ManifestEntry> = local_manifest
+        .entries
+        .iter()
+        .map(|e| ((e.kind, e.id.clone()), e))
+        .collect();
+    let remote_map: BTreeMap<(ArtifactKind, String), &ManifestEntry> = remote_manifest
+        .entries
+        .iter()
+        .map(|e| ((e.kind, e.id.clone()), e))
+        .collect();
+
+    let mut to_push = Vec::new();
+    let mut to_pull = Vec::new();
+
+    for (key, local) in &local_map {
+        match remote_map.get(key) {
+            None => to_push.push(key.clone()),
+            Some(remote) => {
+                if local.content_hash == remote.content_hash {
+                    continue;
+                }
+                if local.base_revision >= remote.revision && local.revision > remote.revision {
+                    to_push.push(key.clone());
+                } else if remote.base_revision >= local.revision && remote.revision > local.revision
+                {
+                    to_pull.push(ArtifactKey {
+                        kind: key.0,
+                        id: key.1.clone(),
+                    });
+                } else {
+                    // Concurrent divergence — preserve both sides via conflict queue.
+                    let local_b64 = vault.pack_artifact_b64(key.0, &key.1).ok();
+                    let pulled = client
+                        .pull(&PullRequest {
+                            keys: vec![ArtifactKey {
+                                kind: key.0,
+                                id: key.1.clone(),
+                            }],
+                        })
+                        .await
+                        .ok();
+                    let remote_b64 = pulled
+                        .and_then(|p| p.bundles.into_iter().next())
+                        .map(|b| b.payload_b64);
+                    store.upsert_conflict(&ConflictRecord {
+                        id: Uuid::new_v4().to_string(),
+                        conflict_kind: ConflictKind::SyncDivergence,
+                        artifact_id: key.1.clone(),
+                        artifact_kind: key.0,
+                        local_hash: local.content_hash.clone(),
+                        remote_hash: remote.content_hash.clone(),
+                        diff_text: format!(
+                            "Diverged {}:{} (local rev {} vs remote rev {})",
+                            key.0, key.1, local.revision, remote.revision
+                        ),
+                        local_payload_b64: local_b64,
+                        remote_payload_b64: remote_b64,
+                        source_path: None,
+                        harness: None,
+                        created_at: now_rfc3339(),
+                        status: "open".to_owned(),
+                    })?;
+                    report.conflicts += 1;
+                }
+            }
+        }
+    }
+
+    for key in remote_map.keys() {
+        if !local_map.contains_key(key) {
+            to_pull.push(ArtifactKey {
+                kind: key.0,
+                id: key.1.clone(),
+            });
+        }
+    }
+
+    // Push in chunks of 25 bundles so payloads remain responsive.
+    for chunk in to_push.chunks(25) {
+        let mut bundles = Vec::with_capacity(chunk.len());
+        for (kind, id) in chunk {
+            let meta = vault.load_meta(*kind, id)?;
+            let payload_b64 = vault.pack_artifact_b64(*kind, id)?;
+            bundles.push(PushBundle { meta, payload_b64 });
+        }
+        let push_resp = client
+            .push(&PushRequest {
+                bundles,
+                tombstones: local_manifest.tombstones.clone(),
+                legal_gate_components: local_manifest.legal_gate_components.clone(),
+                machine_name: cfg.machine_name.clone(),
+            })
+            .await?;
+        report.pushed += push_resp.applied;
+        report.conflicts += push_resp.conflicts;
+    }
+
+    if !to_pull.is_empty() {
+        for chunk in to_pull.chunks(25) {
+            let pull_resp = client
+                .pull(&PullRequest {
+                    keys: chunk.to_vec(),
+                })
+                .await?;
+            for bundle in pull_resp.bundles {
+                let stored = vault.apply_packed_artifact(
+                    bundle.meta,
+                    &bundle.payload_b64,
+                    "sync pull from server",
+                )?;
+                store.upsert_artifact_from_vault(vault, &stored)?;
+                report.pulled += 1;
+            }
+            for tomb in pull_resp.tombstones {
+                vault.add_tombstone(tomb)?;
+                report.tombstones += 1;
+            }
+        }
+    }
+
+    if !remote_manifest.legal_gate_components.is_empty() {
+        let mut lm = vault.load_manifest()?;
+        if lm.legal_gate_components.is_empty() {
+            lm.legal_gate_components = remote_manifest.legal_gate_components;
+            vault.save_manifest(&lm)?;
+        }
+    }
+
+    for tomb in &remote_manifest.tombstones {
+        vault.add_tombstone(tomb.clone())?;
+    }
+
+    if report.pulled > 0 || !remote_manifest.tombstones.is_empty() {
+        store.rebuild_from_vault(vault)?;
+    }
+
+    let outcomes = store.recent_outcomes(2000).unwrap_or_default();
+    let experiments = store.all_experiments().unwrap_or_default();
+    if !outcomes.is_empty() || !experiments.is_empty() {
+        let _ = client
+            .send_outcomes(&crate::protocol::OutcomesBatchRequest {
+                outcomes,
+                experiments,
+            })
+            .await;
+    }
+
+    let final_manifest = crate::build_manifest(vault)?;
+    let hb = MachineInfo {
+        machine_id: cfg.machine_id.clone(),
+        machine_name: cfg.machine_name.clone(),
+        os: OsTarget::current(),
+        harnesses: detect_installed_harnesses(home),
+        catalog_revision: final_manifest.catalog_revision,
+        last_seen_at: now_rfc3339(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+    };
+    let _ = client.heartbeat(&hb).await;
+    store.upsert_machine(&hb)?;
+
+    Ok(report)
+}
+
+/// Resolves an open conflict or drift entry (`keep_local`, `accept_remote`, `import`, `dismiss`).
+///
+/// # Errors
+/// Returns [`SyncError`] if conflict is missing or applying fails.
+pub fn resolve_conflict(
+    vault: &Vault,
+    store: &Store,
+    conflict_id: &str,
+    resolution: &str,
+    machine_name: &str,
+) -> Result<(), SyncError> {
+    let Some(c) = store.get_conflict(conflict_id)? else {
+        return Err(SyncError::ConflictNotFound(conflict_id.to_owned()));
+    };
+    match resolution {
+        "keep_local" => {
+            if let Ok(mut meta) = vault.load_meta(c.artifact_kind, &c.artifact_id) {
+                meta.base_revision = meta.revision + 1;
+                meta.revision += 2;
+                meta.updated_at = now_rfc3339();
+                meta.updated_by_machine = machine_name.to_owned();
+                let saved = vault.save_meta(
+                    meta,
+                    &format!("resolve conflict keep_local {}", c.artifact_id),
+                )?;
+                store.upsert_artifact_from_vault(vault, &saved)?;
+            }
+            store.set_conflict_status(conflict_id, "resolved_local")?;
+        }
+        "accept_remote" => {
+            if let Some(ref b64) = c.remote_payload_b64 {
+                let mut meta = vault
+                    .load_meta(c.artifact_kind, &c.artifact_id)
+                    .unwrap_or_else(|_| sm_core::ArtifactMeta {
+                        id: c.artifact_id.clone(),
+                        kind: c.artifact_kind,
+                        name: c.artifact_id.clone(),
+                        description: String::new(),
+                        collection: "general".to_owned(),
+                        tags: Vec::new(),
+                        clients: None,
+                        os: None,
+                        delivery: sm_core::SkillDelivery::Native,
+                        visibility: sm_core::Visibility::Private,
+                        license: None,
+                        origin: sm_core::Origin::Local,
+                        destination: None,
+                        gate_scope: None,
+                        legal_gate: false,
+                        windows_source: None,
+                        windows_launcher: None,
+                        installed_key: None,
+                        omp_group: None,
+                        content_hash: String::new(),
+                        revision: 1,
+                        base_revision: 0,
+                        updated_at: now_rfc3339(),
+                        updated_by_machine: machine_name.to_owned(),
+                    });
+                meta.base_revision = meta.revision;
+                meta.revision += 1;
+                meta.updated_at = now_rfc3339();
+                meta.updated_by_machine = machine_name.to_owned();
+                let saved = vault.apply_packed_artifact(
+                    meta,
+                    b64,
+                    &format!("resolve conflict accept_remote {}", c.artifact_id),
+                )?;
+                store.upsert_artifact_from_vault(vault, &saved)?;
+            }
+            store.set_conflict_status(conflict_id, "resolved_remote")?;
+        }
+        "import" => {
+            if let Some(ref src) = c.source_path {
+                let p = Path::new(src);
+                if p.is_dir() && p.join("SKILL.md").is_file() {
+                    let skill_md = fs::read_to_string(p.join("SKILL.md")).unwrap_or_default();
+                    let fm = sm_core::frontmatter::parse_frontmatter(&skill_md);
+                    let meta = sm_core::ArtifactMeta {
+                        id: c.artifact_id.clone(),
+                        kind: c.artifact_kind,
+                        name: fm.name.unwrap_or_else(|| c.artifact_id.clone()),
+                        description: fm.description.unwrap_or_default(),
+                        collection: "imported-drift".to_owned(),
+                        tags: vec!["drift".to_owned()],
+                        clients: None,
+                        os: None,
+                        delivery: sm_core::SkillDelivery::Native,
+                        visibility: sm_core::Visibility::Private,
+                        license: fm.license,
+                        origin: sm_core::Origin::Local,
+                        destination: None,
+                        gate_scope: None,
+                        legal_gate: false,
+                        windows_source: None,
+                        windows_launcher: None,
+                        installed_key: None,
+                        omp_group: None,
+                        content_hash: String::new(),
+                        revision: 1,
+                        base_revision: 0,
+                        updated_at: now_rfc3339(),
+                        updated_by_machine: machine_name.to_owned(),
+                    };
+                    let saved = vault.write_artifact_from_source(
+                        meta,
+                        p,
+                        &format!("import untracked drift {}", c.artifact_id),
+                    )?;
+                    store.upsert_artifact_from_vault(vault, &saved)?;
+                }
+            }
+            store.set_conflict_status(conflict_id, "imported")?;
+        }
+        _ => {
+            store.set_conflict_status(conflict_id, "dismissed")?;
+        }
+    }
+    Ok(())
+}
+
+async fn check_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+) -> Result<T, SyncError> {
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(SyncError::RemoteStatus {
+            status: status.as_u16(),
+            body: resp.text().await.unwrap_or_default(),
+        });
+    }
+    Ok(resp.json().await?)
+}

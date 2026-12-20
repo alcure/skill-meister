@@ -1,0 +1,16 @@
+[Unit]
+Description=Skill Meister by Alcure Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/skill-meister serve --bind 127.0.0.1:49400 --enable-mcp
+Restart=on-failure
+RestartSec=5
+Environment=RUST_LOG=info
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,1162 @@
+//! Directory-bundle Vault with automatic internal Git history and tar.gz serialization.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use git2::{Commit, IndexAddOption, Oid, Repository, Signature};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use similar::TextDiff;
+use tar::{Archive, Builder, Header};
+use uuid::Uuid;
+use walkdir::WalkDir;
+
+use sm_core::builtin::{BUILTIN_SKILL_MD, BUILTIN_SKILL_NAME};
+use sm_core::frontmatter::parse_frontmatter;
+use sm_core::model::{
+    ArtifactKind, ArtifactMeta, Origin, SkillDelivery, Tombstone, Visibility, now_rfc3339,
+};
+use sm_core::tokens::{TokenEstimate, estimate_artifact_tokens};
+
+use crate::VaultError;
+
+const VAULT_MANIFEST_FILE: &str = "vault.toml";
+const META_FILE: &str = ".sm-meta.toml";
+const ARTIFACTS_DIR: &str = "artifacts";
+const BUNDLE_DIR: &str = "bundle";
+
+/// Persistent manifest stored at `<vault_dir>/vault.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultManifest {
+    /// Vault schema version.
+    #[serde(default = "default_version")]
+    pub version: u32,
+    /// Stable Vault UUID.
+    pub vault_id: String,
+    /// Optional private Git remote URL for off-box backup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_remote: Option<String>,
+    /// Component names that activate the optional conditional gate bundle.
+    #[serde(default)]
+    pub legal_gate_components: Vec<String>,
+    /// Retired artifact tombstones propagated across machines.
+    #[serde(default)]
+    pub tombstones: Vec<Tombstone>,
+}
+
+const fn default_version() -> u32 {
+    1
+}
+
+impl Default for VaultManifest {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            vault_id: Uuid::new_v4().to_string(),
+            backup_remote: None,
+            legal_gate_components: Vec::new(),
+            tombstones: Vec::new(),
+        }
+    }
+}
+
+/// Summary of one Git commit in the Vault's internal history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitRevision {
+    /// Full 40-char commit SHA.
+    pub commit: String,
+    /// Short 8-char SHA.
+    pub short_commit: String,
+    /// Commit summary line.
+    pub message: String,
+    /// Author name.
+    pub author: String,
+    /// Unix timestamp in seconds.
+    pub timestamp: i64,
+}
+
+/// Handle to a private directory-bundle Vault backed by internal Git history.
+#[derive(Debug, Clone)]
+pub struct Vault {
+    root: PathBuf,
+}
+
+impl Vault {
+    /// Opens an existing Vault or creates and initializes a new one with Git history.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if directories, manifest, or Git initialization fail.
+    pub fn open_or_init(root: impl Into<PathBuf>) -> Result<Self, VaultError> {
+        let root = root.into();
+        fs::create_dir_all(root.join(ARTIFACTS_DIR))
+            .map_err(|e| VaultError::io(root.display().to_string(), e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+        }
+        let vault = Self { root };
+        let manifest_path = vault.manifest_path();
+        if !manifest_path.exists() {
+            vault.save_manifest(&VaultManifest::default())?;
+        }
+        vault.ensure_git_repo()?;
+        Ok(vault)
+    }
+
+    /// Root path of the Vault on disk.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Path to `vault.toml`.
+    #[must_use]
+    pub fn manifest_path(&self) -> PathBuf {
+        self.root.join(VAULT_MANIFEST_FILE)
+    }
+
+    /// Path to an imported OMP roles policy stored privately inside the Vault.
+    #[must_use]
+    pub fn omp_roles_path(&self) -> PathBuf {
+        self.root.join("omp-roles").join("roles.json")
+    }
+
+    /// Directory containing `.sm-meta.toml` and `bundle/` for one artifact.
+    #[must_use]
+    pub fn artifact_dir(&self, kind: ArtifactKind, id: &str) -> PathBuf {
+        self.root.join(ARTIFACTS_DIR).join(kind.as_str()).join(id)
+    }
+
+    /// Directory holding the artifact's raw files.
+    #[must_use]
+    pub fn bundle_dir(&self, kind: ArtifactKind, id: &str) -> PathBuf {
+        self.artifact_dir(kind, id).join(BUNDLE_DIR)
+    }
+
+    /// Loads `vault.toml`.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if reading or parsing fails.
+    pub fn load_manifest(&self) -> Result<VaultManifest, VaultError> {
+        let p = self.manifest_path();
+        if !p.exists() {
+            return Ok(VaultManifest::default());
+        }
+        let raw = fs::read_to_string(&p).map_err(|e| VaultError::io(p.display().to_string(), e))?;
+        Ok(toml::from_str(&raw)?)
+    }
+
+    /// Writes `vault.toml` atomically.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if serialization or writing fails.
+    pub fn save_manifest(&self, manifest: &VaultManifest) -> Result<(), VaultError> {
+        let p = self.manifest_path();
+        let encoded = toml::to_string_pretty(manifest)?;
+        write_atomic(&p, encoded.as_bytes())
+    }
+
+    /// Records a tombstone if not already present.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if reading, writing, or committing fails.
+    pub fn add_tombstone(&self, tombstone: Tombstone) -> Result<(), VaultError> {
+        let mut manifest = self.load_manifest()?;
+        let exists = manifest.tombstones.iter().any(|t| {
+            t.kind == tombstone.kind
+                && t.id == tombstone.id
+                && t.destination == tombstone.destination
+        });
+        if !exists {
+            manifest.tombstones.push(tombstone);
+            manifest
+                .tombstones
+                .sort_by(|a, b| (a.kind, &a.id).cmp(&(b.kind, &b.id)));
+            self.save_manifest(&manifest)?;
+        }
+        Ok(())
+    }
+
+    /// Installs the compact mandatory bootstrap skill if absent.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if writing or committing fails.
+    pub fn ensure_builtin_skill(&self) -> Result<ArtifactMeta, VaultError> {
+        if let Ok(existing) = self.load_meta(ArtifactKind::Skill, BUILTIN_SKILL_NAME) {
+            return Ok(existing);
+        }
+        let fm = parse_frontmatter(BUILTIN_SKILL_MD);
+        let meta = ArtifactMeta {
+            id: BUILTIN_SKILL_NAME.to_owned(),
+            kind: ArtifactKind::Skill,
+            name: BUILTIN_SKILL_NAME.to_owned(),
+            description: fm.description.unwrap_or_default(),
+            collection: "builtin".to_owned(),
+            tags: vec!["builtin".to_owned(), "skill-meister".to_owned()],
+            clients: None,
+            os: None,
+            delivery: SkillDelivery::Native,
+            visibility: Visibility::Public,
+            license: Some("MIT OR Apache-2.0".to_owned()),
+            origin: Origin::Builtin,
+            destination: None,
+            gate_scope: None,
+            legal_gate: false,
+            windows_source: None,
+            windows_launcher: None,
+            installed_key: None,
+            omp_group: None,
+            content_hash: String::new(),
+            revision: 1,
+            base_revision: 0,
+            updated_at: now_rfc3339(),
+            updated_by_machine: "builtin".to_owned(),
+        };
+        let files = BTreeMap::from([(
+            "SKILL.md".to_owned(),
+            (BUILTIN_SKILL_MD.as_bytes().to_vec(), false),
+        )]);
+        let saved = self.write_artifact_files(meta, &files, "bootstrap built-in skill-meister")?;
+        Ok(saved)
+    }
+
+    /// Lists all artifacts currently stored in the Vault.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if reading metadata files fails.
+    pub fn list_artifacts(&self) -> Result<Vec<ArtifactMeta>, VaultError> {
+        let mut out = Vec::new();
+        let base = self.root.join(ARTIFACTS_DIR);
+        if !base.is_dir() {
+            return Ok(out);
+        }
+        for kind in ArtifactKind::ALL {
+            let kind_dir = base.join(kind.as_str());
+            if !kind_dir.is_dir() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&kind_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let meta_path = entry.path().join(META_FILE);
+                if meta_path.is_file() {
+                    let raw = fs::read_to_string(&meta_path)
+                        .map_err(|e| VaultError::io(meta_path.display().to_string(), e))?;
+                    let meta: ArtifactMeta = toml::from_str(&raw)?;
+                    out.push(meta);
+                }
+            }
+        }
+        out.sort_by(|a, b| (a.kind, &a.id).cmp(&(b.kind, &b.id)));
+        Ok(out)
+    }
+
+    /// Reads metadata for one artifact.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::NotFound`] if absent, or I/O/parse error.
+    pub fn load_meta(&self, kind: ArtifactKind, id: &str) -> Result<ArtifactMeta, VaultError> {
+        validate_id(id)?;
+        let path = self.artifact_dir(kind, id).join(META_FILE);
+        if !path.is_file() {
+            return Err(VaultError::NotFound(format!("{kind}:{id}")));
+        }
+        let raw =
+            fs::read_to_string(&path).map_err(|e| VaultError::io(path.display().to_string(), e))?;
+        Ok(toml::from_str(&raw)?)
+    }
+
+    /// Saves metadata only (recomputing `content_hash` if empty) and commits to Git.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if writing or committing fails.
+    pub fn save_meta(
+        &self,
+        mut meta: ArtifactMeta,
+        commit_msg: &str,
+    ) -> Result<ArtifactMeta, VaultError> {
+        validate_id(&meta.id)?;
+        let bundle = self.bundle_dir(meta.kind, &meta.id);
+        if bundle.is_dir() && meta.content_hash.is_empty() {
+            meta.content_hash = compute_bundle_hash(&bundle)?;
+        }
+        let meta_path = self.artifact_dir(meta.kind, &meta.id).join(META_FILE);
+        write_atomic(&meta_path, toml::to_string_pretty(&meta)?.as_bytes())?;
+        if !commit_msg.is_empty() {
+            self.commit_all(commit_msg)?;
+        }
+        Ok(meta)
+    }
+
+    /// Replaces an artifact's bundle from a map of relative path → `(bytes, executable)`, updates hash, and commits.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] on invalid relative path, I/O error, or Git failure.
+    pub fn write_artifact_files(
+        &self,
+        mut meta: ArtifactMeta,
+        files: &BTreeMap<String, (Vec<u8>, bool)>,
+        commit_msg: &str,
+    ) -> Result<ArtifactMeta, VaultError> {
+        validate_id(&meta.id)?;
+        let dir = self.artifact_dir(meta.kind, &meta.id);
+        let bundle = dir.join(BUNDLE_DIR);
+        if bundle.exists() {
+            fs::remove_dir_all(&bundle)
+                .map_err(|e| VaultError::io(bundle.display().to_string(), e))?;
+        }
+        fs::create_dir_all(&bundle).map_err(|e| VaultError::io(bundle.display().to_string(), e))?;
+        for (rel, (bytes, executable)) in files {
+            let clean = validate_rel_path(rel)?;
+            if is_ignored_rel_path(&clean) {
+                continue;
+            }
+            let target = bundle.join(&clean);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| VaultError::io(parent.display().to_string(), e))?;
+            }
+            fs::write(&target, bytes)
+                .map_err(|e| VaultError::io(target.display().to_string(), e))?;
+            #[cfg(unix)]
+            if *executable {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o755));
+            }
+            #[cfg(not(unix))]
+            let _ = executable;
+        }
+        meta.content_hash = compute_bundle_hash(&bundle)?;
+        let meta_path = dir.join(META_FILE);
+        write_atomic(&meta_path, toml::to_string_pretty(&meta)?.as_bytes())?;
+        if !commit_msg.is_empty() {
+            self.commit_all(commit_msg)?;
+        }
+        Ok(meta)
+    }
+
+    /// Copies a source directory (or single file) into an artifact's bundle, ignoring transient junk.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] on I/O or Git failure.
+    pub fn write_artifact_from_source(
+        &self,
+        mut meta: ArtifactMeta,
+        source: &Path,
+        commit_msg: &str,
+    ) -> Result<ArtifactMeta, VaultError> {
+        validate_id(&meta.id)?;
+        let dir = self.artifact_dir(meta.kind, &meta.id);
+        let bundle = dir.join(BUNDLE_DIR);
+        if bundle.exists() {
+            fs::remove_dir_all(&bundle)
+                .map_err(|e| VaultError::io(bundle.display().to_string(), e))?;
+        }
+        fs::create_dir_all(&bundle).map_err(|e| VaultError::io(bundle.display().to_string(), e))?;
+
+        if source.is_file() {
+            let fname = source
+                .file_name()
+                .ok_or_else(|| VaultError::InvalidPath(source.display().to_string()))?;
+            let dst = bundle.join(fname);
+            copy_file_with_mode(source, &dst)?;
+        } else if source.is_dir() {
+            copy_dir_clean(source, &bundle)?;
+        } else {
+            return Err(VaultError::NotFound(source.display().to_string()));
+        }
+
+        meta.content_hash = compute_bundle_hash(&bundle)?;
+        let meta_path = dir.join(META_FILE);
+        write_atomic(&meta_path, toml::to_string_pretty(&meta)?.as_bytes())?;
+        if !commit_msg.is_empty() {
+            self.commit_all(commit_msg)?;
+        }
+        Ok(meta)
+    }
+
+    /// Lists all relative file paths inside an artifact's bundle (sorted).
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] on invalid ID or I/O error.
+    pub fn list_bundle_files(
+        &self,
+        kind: ArtifactKind,
+        id: &str,
+    ) -> Result<Vec<String>, VaultError> {
+        validate_id(id)?;
+        let bundle = self.bundle_dir(kind, id);
+        if !bundle.is_dir() {
+            return Err(VaultError::NotFound(format!("{kind}:{id}")));
+        }
+        let mut files = Vec::new();
+        for entry in WalkDir::new(&bundle).sort_by_file_name() {
+            let entry = entry.map_err(|e| VaultError::InvalidPath(e.to_string()))?;
+            if entry.file_type().is_file() {
+                let rel = entry
+                    .path()
+                    .strip_prefix(&bundle)
+                    .map_err(|e| VaultError::InvalidPath(e.to_string()))?;
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if !is_ignored_rel_path(&rel_str) {
+                    files.push(rel_str);
+                }
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    /// Reads one UTF-8 file from inside an artifact's bundle.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] on path traversal, missing file, or non-UTF-8 content.
+    pub fn read_bundle_file(
+        &self,
+        kind: ArtifactKind,
+        id: &str,
+        rel_path: &str,
+    ) -> Result<String, VaultError> {
+        validate_id(id)?;
+        let clean = validate_rel_path(rel_path)?;
+        let full = self.bundle_dir(kind, id).join(&clean);
+        if !full.is_file() {
+            return Err(VaultError::NotFound(format!("{kind}:{id}/{clean}")));
+        }
+        fs::read_to_string(&full).map_err(|e| VaultError::io(full.display().to_string(), e))
+    }
+
+    /// Writes or updates one file inside an artifact's bundle, refreshes frontmatter/hash/revision, and commits.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] on invalid path, I/O error, or Git error.
+    pub fn save_bundle_file(
+        &self,
+        kind: ArtifactKind,
+        id: &str,
+        rel_path: &str,
+        content: &str,
+        machine_name: &str,
+    ) -> Result<ArtifactMeta, VaultError> {
+        validate_id(id)?;
+        let clean = validate_rel_path(rel_path)?;
+        let mut meta = self.load_meta(kind, id)?;
+        let bundle = self.bundle_dir(kind, id);
+        let full = bundle.join(&clean);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| VaultError::io(parent.display().to_string(), e))?;
+        }
+        write_atomic(&full, content.as_bytes())?;
+        if clean == "SKILL.md" {
+            let fm = parse_frontmatter(content);
+            if let Some(d) = fm.description {
+                meta.description = d;
+            }
+            if let Some(l) = fm.license {
+                meta.license = Some(l);
+            }
+        }
+        let new_hash = compute_bundle_hash(&bundle)?;
+        if new_hash != meta.content_hash {
+            meta.base_revision = meta.revision;
+            meta.revision += 1;
+            meta.content_hash = new_hash;
+            meta.updated_at = now_rfc3339();
+            meta.updated_by_machine = machine_name.to_owned();
+            if let Origin::GitRepo {
+                upstream_hash: Some(ref up),
+                ref mut modified_locally,
+                ..
+            } = meta.origin
+                && meta.content_hash != *up
+            {
+                *modified_locally = true;
+            }
+        }
+        let meta_path = self.artifact_dir(kind, id).join(META_FILE);
+        write_atomic(&meta_path, toml::to_string_pretty(&meta)?.as_bytes())?;
+        self.commit_all(&format!("edit {kind}:{id}/{clean}"))?;
+        Ok(meta)
+    }
+
+    /// Deletes one file inside an artifact's bundle and commits.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if deleting fails or path is invalid.
+    pub fn delete_bundle_file(
+        &self,
+        kind: ArtifactKind,
+        id: &str,
+        rel_path: &str,
+        machine_name: &str,
+    ) -> Result<ArtifactMeta, VaultError> {
+        validate_id(id)?;
+        let clean = validate_rel_path(rel_path)?;
+        if clean == "SKILL.md" && kind == ArtifactKind::Skill {
+            return Err(VaultError::InvalidPath("cannot delete SKILL.md".to_owned()));
+        }
+        let mut meta = self.load_meta(kind, id)?;
+        let full = self.bundle_dir(kind, id).join(&clean);
+        if full.is_file() {
+            fs::remove_file(&full).map_err(|e| VaultError::io(full.display().to_string(), e))?;
+        }
+        let bundle = self.bundle_dir(kind, id);
+        meta.base_revision = meta.revision;
+        meta.revision += 1;
+        meta.content_hash = compute_bundle_hash(&bundle)?;
+        meta.updated_at = now_rfc3339();
+        meta.updated_by_machine = machine_name.to_owned();
+        let meta_path = self.artifact_dir(kind, id).join(META_FILE);
+        write_atomic(&meta_path, toml::to_string_pretty(&meta)?.as_bytes())?;
+        self.commit_all(&format!("delete {kind}:{id}/{clean}"))?;
+        Ok(meta)
+    }
+
+    /// Deletes an artifact from the Vault, records a tombstone, and commits.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] on I/O or Git error.
+    pub fn remove_artifact(
+        &self,
+        kind: ArtifactKind,
+        id: &str,
+        reason: &str,
+    ) -> Result<(), VaultError> {
+        validate_id(id)?;
+        let meta = self.load_meta(kind, id).ok();
+        let dir = self.artifact_dir(kind, id);
+        if dir.exists() {
+            fs::remove_dir_all(&dir).map_err(|e| VaultError::io(dir.display().to_string(), e))?;
+        }
+        self.add_tombstone(Tombstone {
+            id: id.to_owned(),
+            kind,
+            destination: meta.and_then(|m| m.destination),
+            retired_at: now_rfc3339(),
+            reason: reason.to_owned(),
+            legal_gate: false,
+        })?;
+        self.commit_all(&format!("retire {kind}:{id}"))?;
+        Ok(())
+    }
+
+    /// Computes token estimates and preview text for an artifact.
+    #[must_use]
+    pub fn estimate_tokens(&self, meta: &ArtifactMeta) -> (TokenEstimate, String) {
+        let bundle = self.bundle_dir(meta.kind, &meta.id);
+        let (body, bytes) = read_bundle_text_summary(&bundle);
+        let est = estimate_artifact_tokens(&meta.name, &meta.description, &body, bytes);
+        (est, body)
+    }
+
+    /// Packs an artifact's bundle as base64-encoded tar.gz for sync or conflict snapshots.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] on I/O failure.
+    pub fn pack_artifact_b64(&self, kind: ArtifactKind, id: &str) -> Result<String, VaultError> {
+        let bundle = self.bundle_dir(kind, id);
+        let raw = pack_bundle_tar_gz(&bundle)?;
+        Ok(BASE64.encode(raw))
+    }
+
+    /// Unpacks a base64 tar.gz bundle into an artifact directory and writes metadata.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if base64, tar, path validation, or commit fails.
+    pub fn apply_packed_artifact(
+        &self,
+        meta: ArtifactMeta,
+        payload_b64: &str,
+        commit_msg: &str,
+    ) -> Result<ArtifactMeta, VaultError> {
+        validate_id(&meta.id)?;
+        let raw = BASE64
+            .decode(payload_b64)
+            .map_err(|e| VaultError::InvalidPath(format!("invalid base64 payload: {e}")))?;
+        let dir = self.artifact_dir(meta.kind, &meta.id);
+        let bundle = dir.join(BUNDLE_DIR);
+        unpack_bundle_tar_gz(&raw, &bundle)?;
+        let mut stored = meta;
+        stored.content_hash = compute_bundle_hash(&bundle)?;
+        let meta_path = dir.join(META_FILE);
+        write_atomic(&meta_path, toml::to_string_pretty(&stored)?.as_bytes())?;
+        if !commit_msg.is_empty() {
+            self.commit_all(commit_msg)?;
+        }
+        Ok(stored)
+    }
+
+    /// Returns internal Git commit history, optionally filtered to a single artifact path.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Git`] if Git traversal fails.
+    pub fn git_history(
+        &self,
+        filter: Option<(ArtifactKind, &str)>,
+        limit: usize,
+    ) -> Result<Vec<GitRevision>, VaultError> {
+        let repo = self.ensure_git_repo()?;
+        let Ok(head) = repo.head() else {
+            return Ok(Vec::new());
+        };
+        let Some(oid) = head.target() else {
+            return Ok(Vec::new());
+        };
+        let prefix = filter.map(|(k, id)| format!("{ARTIFACTS_DIR}/{}/{id}/", k.as_str()));
+        let mut revwalk = repo.revwalk()?;
+        revwalk.push(oid)?;
+        revwalk.set_sorting(git2::Sort::TIME)?;
+
+        let mut out = Vec::new();
+        for item in revwalk {
+            if out.len() >= limit {
+                break;
+            }
+            let Ok(cid) = item else { continue };
+            let Ok(commit) = repo.find_commit(cid) else {
+                continue;
+            };
+            if let Some(ref pfx) = prefix
+                && !commit_touches_prefix(&repo, &commit, pfx)
+            {
+                continue;
+            }
+            let sha = cid.to_string();
+            out.push(GitRevision {
+                short_commit: sha.chars().take(8).collect(),
+                commit: sha,
+                message: commit.summary().ok().flatten().unwrap_or("").to_owned(),
+                author: commit
+                    .author()
+                    .name()
+                    .ok()
+                    .unwrap_or("skill-meister")
+                    .to_owned(),
+                timestamp: commit.time().seconds(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Restores an artifact's bundle and metadata from a historical Vault Git commit.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if commit or artifact tree does not exist.
+    pub fn rollback_artifact(
+        &self,
+        kind: ArtifactKind,
+        id: &str,
+        commit_sha: &str,
+        machine_name: &str,
+    ) -> Result<ArtifactMeta, VaultError> {
+        validate_id(id)?;
+        let repo = self.ensure_git_repo()?;
+        let oid = Oid::from_str(commit_sha)?;
+        let commit = repo.find_commit(oid)?;
+        let tree = commit.tree()?;
+        let rel_bundle = format!("{ARTIFACTS_DIR}/{}/{id}/{BUNDLE_DIR}", kind.as_str());
+        let entry = tree
+            .get_path(Path::new(&rel_bundle))
+            .map_err(|_| VaultError::NotFound(format!("{rel_bundle} @ {commit_sha}")))?;
+        let bundle_obj = entry.to_object(&repo)?;
+        let bundle_tree = bundle_obj
+            .as_tree()
+            .ok_or_else(|| VaultError::InvalidPath("bundle entry is not a tree".to_owned()))?;
+
+        let mut files = BTreeMap::new();
+        collect_tree_files(&repo, bundle_tree, "", &mut files)?;
+
+        let mut meta = self.load_meta(kind, id)?;
+        meta.base_revision = meta.revision;
+        meta.revision += 1;
+        meta.updated_at = now_rfc3339();
+        meta.updated_by_machine = machine_name.to_owned();
+        let short: String = commit_sha.chars().take(8).collect();
+        self.write_artifact_files(meta, &files, &format!("rollback {kind}:{id} to {short}"))
+    }
+
+    /// Computes a unified diff between two text strings.
+    #[must_use]
+    pub fn unified_diff(old_label: &str, new_label: &str, old: &str, new: &str) -> String {
+        TextDiff::from_lines(old, new)
+            .unified_diff()
+            .header(old_label, new_label)
+            .to_string()
+    }
+
+    /// Stages and commits any pending changes in the Vault Git repo.
+    ///
+    /// # Errors
+    /// Returns [`VaultError::Git`] on failure.
+    pub fn commit_all(&self, message: &str) -> Result<Option<String>, VaultError> {
+        let repo = self.ensure_git_repo()?;
+        let mut index = repo.index()?;
+        index.add_all(["."].iter(), IndexAddOption::DEFAULT, None)?;
+        index.update_all(["."].iter(), None)?;
+        index.write()?;
+        let tree_id = index.write_tree()?;
+        let tree = repo.find_tree(tree_id)?;
+
+        let sig = Signature::now("Skill Meister", "skill-meister@local")?;
+        let parent = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
+        if let Some(ref p) = parent
+            && p.tree_id() == tree_id
+        {
+            return Ok(None);
+        }
+        let oid = match parent {
+            Some(ref p) => repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &[p])?,
+            None => repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &[])?,
+        };
+        Ok(Some(oid.to_string()))
+    }
+
+    fn ensure_git_repo(&self) -> Result<Repository, VaultError> {
+        let git_dir = self.root.join(".git");
+        let repo = if git_dir.exists() {
+            Repository::open(&self.root)?
+        } else {
+            let repo = Repository::init(&self.root)?;
+            let gi = self.root.join(".gitignore");
+            if !gi.exists() {
+                let _ = fs::write(gi, "*.tmp\n.DS_Store\n__pycache__/\n*.pyc\n");
+            }
+            repo
+        };
+        Ok(repo)
+    }
+}
+
+fn collect_tree_files(
+    repo: &Repository,
+    tree: &git2::Tree<'_>,
+    prefix: &str,
+    out: &mut BTreeMap<String, (Vec<u8>, bool)>,
+) -> Result<(), VaultError> {
+    for entry in tree {
+        let Ok(name) = entry.name() else { continue };
+        let rel = if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        match entry.kind() {
+            Some(git2::ObjectType::Tree) => {
+                let obj = entry.to_object(repo)?;
+                if let Some(sub) = obj.as_tree() {
+                    collect_tree_files(repo, sub, &rel, out)?;
+                }
+            }
+            Some(git2::ObjectType::Blob) => {
+                let obj = entry.to_object(repo)?;
+                if let Some(blob) = obj.as_blob() {
+                    let exec = entry.filemode() == 0o100_755;
+                    out.insert(rel, (blob.content().to_vec(), exec));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn commit_touches_prefix(repo: &Repository, commit: &Commit<'_>, prefix: &str) -> bool {
+    let Ok(tree) = commit.tree() else {
+        return false;
+    };
+    let parent_tree = commit.parent(0).ok().and_then(|p| p.tree().ok());
+    let mut opts = git2::DiffOptions::new();
+    opts.pathspec(prefix);
+    let Ok(diff) = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), Some(&mut opts))
+    else {
+        return false;
+    };
+    diff.deltas().len() > 0
+}
+
+/// Returns `true` for transient artifacts excluded from Vault imports and hashes.
+#[must_use]
+pub fn is_ignored_rel_path(rel: &str) -> bool {
+    let normalized = rel.replace('\\', "/");
+    normalized.split('/').any(|part| {
+        matches!(part, "__pycache__" | ".git" | ".DS_Store" | "Thumbs.db")
+            || part.ends_with(".pyc")
+            || part.ends_with(".pyo")
+    })
+}
+
+/// Computes a deterministic SHA-256 hex digest over sorted relative paths, executable bit, and bytes.
+///
+/// # Errors
+/// Returns [`VaultError`] if walking or reading bundle files fails.
+pub fn compute_bundle_hash(bundle: &Path) -> Result<String, VaultError> {
+    if !bundle.exists() {
+        return Ok(String::new());
+    }
+    let mut entries = Vec::new();
+    for entry in WalkDir::new(bundle).sort_by_file_name() {
+        let entry = entry.map_err(|e| VaultError::InvalidPath(e.to_string()))?;
+        if entry.file_type().is_file() {
+            let rel = entry
+                .path()
+                .strip_prefix(bundle)
+                .map_err(|e| VaultError::InvalidPath(e.to_string()))?;
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if is_ignored_rel_path(&rel_str) {
+                continue;
+            }
+            entries.push((rel_str, entry.path().to_path_buf()));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = Sha256::new();
+    for (rel, path) in entries {
+        let bytes = fs::read(&path).map_err(|e| VaultError::io(path.display().to_string(), e))?;
+        let exec = is_executable(&path);
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8, u8::from(exec), 0u8]);
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+        hasher.update([0xffu8]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Reads the primary document body (`SKILL.md` or first `.md`/text file) and total bundle bytes.
+#[must_use]
+pub fn read_bundle_text_summary(bundle: &Path) -> (String, u64) {
+    let mut total_bytes = 0u64;
+    let mut primary = String::new();
+    let skill_md = bundle.join("SKILL.md");
+    if skill_md.is_file()
+        && let Ok(text) = fs::read_to_string(&skill_md)
+    {
+        primary = text;
+    }
+    if bundle.is_dir() {
+        for entry in WalkDir::new(bundle)
+            .sort_by_file_name()
+            .into_iter()
+            .flatten()
+        {
+            if entry.file_type().is_file() {
+                let rel = entry
+                    .path()
+                    .strip_prefix(bundle)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                if is_ignored_rel_path(&rel) {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata() {
+                    total_bytes += meta.len();
+                }
+                if primary.is_empty()
+                    && entry.metadata().map(|m| m.len() < 128_000).unwrap_or(false)
+                    && let Ok(text) = fs::read_to_string(entry.path())
+                {
+                    primary = text;
+                }
+            }
+        }
+    }
+    (primary, total_bytes)
+}
+
+/// Serializes a bundle directory to gzip-compressed tar bytes.
+///
+/// # Errors
+/// Returns [`VaultError`] on I/O failure.
+pub fn pack_bundle_tar_gz(bundle: &Path) -> Result<Vec<u8>, VaultError> {
+    let enc = GzEncoder::new(Vec::new(), Compression::default());
+    let mut tar = Builder::new(enc);
+    if bundle.is_dir() {
+        let mut files = Vec::new();
+        for entry in WalkDir::new(bundle).sort_by_file_name() {
+            let entry = entry.map_err(|e| VaultError::InvalidPath(e.to_string()))?;
+            if entry.file_type().is_file() {
+                let rel = entry
+                    .path()
+                    .strip_prefix(bundle)
+                    .map_err(|e| VaultError::InvalidPath(e.to_string()))?;
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if !is_ignored_rel_path(&rel_str) {
+                    files.push((rel_str, entry.path().to_path_buf()));
+                }
+            }
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel, path) in files {
+            let data =
+                fs::read(&path).map_err(|e| VaultError::io(path.display().to_string(), e))?;
+            let mut header = Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(if is_executable(&path) { 0o755 } else { 0o644 });
+            header.set_cksum();
+            tar.append_data(&mut header, rel, data.as_slice())
+                .map_err(|e| VaultError::io(path.display().to_string(), e))?;
+        }
+    }
+    let enc = tar
+        .into_inner()
+        .map_err(|e| VaultError::io(bundle.display().to_string(), e))?;
+    enc.finish()
+        .map_err(|e| VaultError::io(bundle.display().to_string(), e))
+}
+
+/// Safely unpacks a gzip-compressed tar archive into `target`, rejecting path traversal.
+///
+/// # Errors
+/// Returns [`VaultError`] if archive entries escape `target` or I/O fails.
+pub fn unpack_bundle_tar_gz(bytes: &[u8], target: &Path) -> Result<(), VaultError> {
+    if target.exists() {
+        fs::remove_dir_all(target).map_err(|e| VaultError::io(target.display().to_string(), e))?;
+    }
+    fs::create_dir_all(target).map_err(|e| VaultError::io(target.display().to_string(), e))?;
+    let dec = GzDecoder::new(bytes);
+    let mut archive = Archive::new(dec);
+    let entries = archive
+        .entries()
+        .map_err(|e| VaultError::io("tar archive".to_owned(), e))?;
+    for entry in entries {
+        let mut entry = entry.map_err(|e| VaultError::io("tar entry".to_owned(), e))?;
+        let raw_path = entry
+            .path()
+            .map_err(|e| VaultError::io("tar entry path".to_owned(), e))?
+            .to_path_buf();
+        let rel_str = validate_rel_path(&raw_path.to_string_lossy())?;
+        if is_ignored_rel_path(&rel_str) {
+            continue;
+        }
+        let dst = target.join(&rel_str);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| VaultError::io(parent.display().to_string(), e))?;
+        }
+        let mode = entry.header().mode().unwrap_or(0o644);
+        let mut buf = Vec::new();
+        entry
+            .read_to_end(&mut buf)
+            .map_err(|e| VaultError::io(rel_str.clone(), e))?;
+        fs::write(&dst, &buf).map_err(|e| VaultError::io(dst.display().to_string(), e))?;
+        #[cfg(unix)]
+        if mode & 0o111 != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+    }
+    Ok(())
+}
+
+fn copy_dir_clean(src: &Path, dst: &Path) -> Result<(), VaultError> {
+    for entry in WalkDir::new(src).sort_by_file_name() {
+        let entry = entry.map_err(|e| VaultError::InvalidPath(e.to_string()))?;
+        let rel = entry
+            .path()
+            .strip_prefix(src)
+            .map_err(|e| VaultError::InvalidPath(e.to_string()))?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if is_ignored_rel_path(&rel_str) {
+            continue;
+        }
+        let out = dst.join(rel);
+        if entry.file_type().is_dir() {
+            fs::create_dir_all(&out).map_err(|e| VaultError::io(out.display().to_string(), e))?;
+        } else if entry.file_type().is_file() {
+            if let Some(parent) = out.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| VaultError::io(parent.display().to_string(), e))?;
+            }
+            copy_file_with_mode(entry.path(), &out)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_file_with_mode(src: &Path, dst: &Path) -> Result<(), VaultError> {
+    fs::copy(src, dst).map_err(|e| VaultError::io(dst.display().to_string(), e))?;
+    #[cfg(unix)]
+    if is_executable(src) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o755));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|m| m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("cmd" | "bat" | "exe" | "ps1")
+    )
+}
+
+fn validate_id(id: &str) -> Result<(), VaultError> {
+    if id.is_empty()
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+        || id.starts_with('.')
+    {
+        return Err(VaultError::InvalidPath(format!(
+            "invalid artifact id: {id}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_rel_path(rel: &str) -> Result<String, VaultError> {
+    let normalized = rel.trim().replace('\\', "/");
+    if normalized.is_empty() || normalized.starts_with('/') {
+        return Err(VaultError::InvalidPath(format!(
+            "invalid relative path: {rel}"
+        )));
+    }
+    let p = Path::new(&normalized);
+    for comp in p.components() {
+        match comp {
+            Component::Normal(_) => {}
+            _ => {
+                return Err(VaultError::InvalidPath(format!(
+                    "unsafe path component in: {rel}"
+                )));
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| VaultError::io(parent.display().to_string(), e))?;
+    }
+    let tmp = path.with_file_name(format!(
+        ".{}.sm-tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+    ));
+    {
+        let mut f = File::create(&tmp).map_err(|e| VaultError::io(tmp.display().to_string(), e))?;
+        f.write_all(bytes)
+            .map_err(|e| VaultError::io(tmp.display().to_string(), e))?;
+        f.sync_all()
+            .map_err(|e| VaultError::io(tmp.display().to_string(), e))?;
+    }
+    fs::rename(&tmp, path).map_err(|e| VaultError::io(path.display().to_string(), e))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn vault_git_edit_diff_and_rollback() {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::open_or_init(dir.path().join("vault")).unwrap();
+        let meta = ArtifactMeta {
+            id: "demo-skill".to_owned(),
+            kind: ArtifactKind::Skill,
+            name: "demo-skill".to_owned(),
+            description: "First version".to_owned(),
+            collection: "general".to_owned(),
+            tags: Vec::new(),
+            clients: None,
+            os: None,
+            delivery: SkillDelivery::Native,
+            visibility: Visibility::Private,
+            license: None,
+            origin: Origin::Local,
+            destination: None,
+            gate_scope: None,
+            legal_gate: false,
+            windows_source: None,
+            windows_launcher: None,
+            installed_key: None,
+            omp_group: None,
+            content_hash: String::new(),
+            revision: 1,
+            base_revision: 0,
+            updated_at: now_rfc3339(),
+            updated_by_machine: "test".to_owned(),
+        };
+        let files = BTreeMap::from([(
+            "SKILL.md".to_owned(),
+            (
+                b"---\nname: demo-skill\ndescription: v1\n---\n\n# V1\n".to_vec(),
+                false,
+            ),
+        )]);
+        vault
+            .write_artifact_files(meta, &files, "create demo-skill")
+            .unwrap();
+        vault
+            .save_bundle_file(
+                ArtifactKind::Skill,
+                "demo-skill",
+                "SKILL.md",
+                "---\nname: demo-skill\ndescription: v2\n---\n\n# V2\n",
+                "test",
+            )
+            .unwrap();
+        let hist = vault
+            .git_history(Some((ArtifactKind::Skill, "demo-skill")), 10)
+            .unwrap();
+        assert!(hist.len() >= 2, "expected >=2 commits, got {}", hist.len());
+        let oldest = &hist[hist.len() - 1].commit;
+        vault
+            .rollback_artifact(ArtifactKind::Skill, "demo-skill", oldest, "test")
+            .unwrap();
+        let body = vault
+            .read_bundle_file(ArtifactKind::Skill, "demo-skill", "SKILL.md")
+            .unwrap();
+        assert!(body.contains("# V1"));
+    }
+
+    #[test]
+    fn tar_unpack_rejects_traversal() {
+        let dir = TempDir::new().unwrap();
+        let data = b"evil";
+        let mut header = Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        // Write path directly into the raw 512-byte header to bypass Builder's own check.
+        let path_bytes = b"../escape.txt";
+        header.as_mut_bytes()[..path_bytes.len()].copy_from_slice(path_bytes);
+        header.set_cksum();
+
+        let mut tar_buf = Vec::new();
+        tar_buf.extend_from_slice(header.as_bytes());
+        tar_buf.extend_from_slice(data);
+        tar_buf.resize(512 + 512 + 1024, 0);
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&tar_buf).unwrap();
+        let bytes = enc.finish().unwrap();
+        assert!(unpack_bundle_tar_gz(&bytes, &dir.path().join("out")).is_err());
+    }
+}
