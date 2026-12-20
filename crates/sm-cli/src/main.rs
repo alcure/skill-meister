@@ -739,10 +739,12 @@ async fn main() -> Result<()> {
             let rep = backfill_transcripts(&home, &store, &cfg.machine_id, &cfg.machine_name)?;
             let (o, e) = import_legacy_telemetria(&home, &store, &cfg.machine_name)?;
             if let Ok(Some(client)) = SyncClient::from_config(&cfg) {
-                let events = store.recent_usage_events(5000)?;
-                if !events.is_empty() {
+                let events = store.recent_usage_events(50_000)?;
+                for chunk in events.chunks(500) {
                     let _ = client
-                        .send_events(&sm_sync::EventsBatchRequest { events })
+                        .send_events(&sm_sync::EventsBatchRequest {
+                            events: chunk.to_vec(),
+                        })
                         .await;
                 }
                 let outcomes = store.recent_outcomes(2000).unwrap_or_default();

@@ -359,17 +359,36 @@ pub async fn sync_vault_with_server(
         }
     }
 
-    // Push in chunks of 25 bundles so payloads remain responsive.
-    for chunk in to_push.chunks(25) {
-        let mut bundles = Vec::with_capacity(chunk.len());
-        for (kind, id) in chunk {
-            let meta = vault.load_meta(*kind, id)?;
-            let payload_b64 = vault.pack_artifact_b64(*kind, id)?;
-            bundles.push(PushBundle { meta, payload_b64 });
+    // Push in byte-bounded batches so bundles with fonts/schemas stay responsive through proxies.
+    let mut pending = Vec::new();
+    let mut pending_bytes = 0usize;
+    for (kind, id) in &to_push {
+        let meta = vault.load_meta(*kind, id)?;
+        let payload_b64 = vault.pack_artifact_b64(*kind, id)?;
+        let est_bytes = payload_b64.len() + 1024;
+        if !pending.is_empty() && (pending.len() >= 10 || pending_bytes + est_bytes > 1_500_000) {
+            let push_resp = client
+                .push(&PushRequest {
+                    bundles: std::mem::take(&mut pending),
+                    tombstones: Vec::new(),
+                    legal_gate_components: Vec::new(),
+                    machine_name: cfg.machine_name.clone(),
+                })
+                .await?;
+            report.pushed += push_resp.applied;
+            report.conflicts += push_resp.conflicts;
+            pending_bytes = 0;
         }
+        pending_bytes += est_bytes;
+        pending.push(PushBundle { meta, payload_b64 });
+    }
+    if !pending.is_empty()
+        || !local_manifest.tombstones.is_empty()
+        || !local_manifest.legal_gate_components.is_empty()
+    {
         let push_resp = client
             .push(&PushRequest {
-                bundles,
+                bundles: pending,
                 tombstones: local_manifest.tombstones.clone(),
                 legal_gate_components: local_manifest.legal_gate_components.clone(),
                 machine_name: cfg.machine_name.clone(),

@@ -100,7 +100,8 @@ pub fn build_router(state: AppState) -> Router {
         r = r.route("/mcp", post(mcp_http_post));
     }
 
-    r.with_state(state)
+    r.layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
+        .with_state(state)
 }
 
 fn sec_headers(mut resp: Response) -> Response {
