@@ -213,7 +213,9 @@ pub fn apply_server_push(
                 resp.applied += 1;
             }
             Ok(existing) => {
-                if existing.content_hash == incoming.content_hash {
+                if existing.content_hash == incoming.content_hash
+                    && existing.revision == incoming.revision
+                {
                     continue;
                 }
                 let is_ff = incoming.base_revision >= existing.revision
@@ -411,5 +413,81 @@ mod tests {
             .read_bundle_file(ArtifactKind::Skill, "sync-demo", "SKILL.md")
             .unwrap();
         assert_eq!(kept, "# v2\n");
+    }
+
+    #[test]
+    fn fast_forward_metadata_only_delivery_change_updates_vault_and_store() {
+        let dir = TempDir::new().unwrap();
+        let server_vault = Vault::open_or_init(dir.path().join("srv")).unwrap();
+        let server_store = Store::open_in_memory().unwrap();
+        let client_vault = Vault::open_or_init(dir.path().join("cli")).unwrap();
+
+        let files = BTreeMap::from([("SKILL.md".to_owned(), (b"# same\n".to_vec(), false))]);
+        let m1 = client_vault
+            .write_artifact_files(sample_meta("meta-sync", 1, 0), &files, "v1")
+            .unwrap();
+        let payload = client_vault
+            .pack_artifact_b64(ArtifactKind::Skill, "meta-sync")
+            .unwrap();
+        let r1 = apply_server_push(
+            &server_vault,
+            &server_store,
+            &PushRequest {
+                bundles: vec![PushBundle {
+                    meta: m1,
+                    payload_b64: payload.clone(),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r1.applied, 1);
+        assert_eq!(r1.conflicts, 0);
+
+        let m2 = client_vault
+            .set_artifact_delivery(
+                ArtifactKind::Skill,
+                "meta-sync",
+                SkillDelivery::OnDemand,
+                "test",
+            )
+            .unwrap();
+        assert_eq!(m2.revision, 2);
+        assert_eq!(m2.base_revision, 1);
+        assert_eq!(
+            m2.content_hash,
+            server_vault
+                .load_meta(ArtifactKind::Skill, "meta-sync")
+                .unwrap()
+                .content_hash
+        );
+
+        let r2 = apply_server_push(
+            &server_vault,
+            &server_store,
+            &PushRequest {
+                bundles: vec![PushBundle {
+                    meta: m2,
+                    payload_b64: payload,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r2.applied, 1);
+        assert_eq!(r2.conflicts, 0);
+
+        let srv_meta = server_vault
+            .load_meta(ArtifactKind::Skill, "meta-sync")
+            .unwrap();
+        assert_eq!(srv_meta.delivery, SkillDelivery::OnDemand);
+        assert_eq!(srv_meta.revision, 2);
+
+        let rows = server_store
+            .list_artifacts(&sm_store::ArtifactFilter::default(), 30)
+            .unwrap();
+        let row = rows.iter().find(|r| r.meta.id == "meta-sync").unwrap();
+        assert_eq!(row.meta.delivery, SkillDelivery::OnDemand);
+        assert_eq!(row.meta.revision, 2);
     }
 }

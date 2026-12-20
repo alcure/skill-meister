@@ -321,7 +321,7 @@ pub async fn sync_vault_with_server(
         match remote_map.get(key) {
             None => to_push.push(key.clone()),
             Some(remote) => {
-                if local.content_hash == remote.content_hash {
+                if local.content_hash == remote.content_hash && local.revision == remote.revision {
                     continue;
                 }
                 if local.base_revision >= remote.revision && local.revision > remote.revision {
