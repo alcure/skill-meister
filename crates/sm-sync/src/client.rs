@@ -191,6 +191,27 @@ impl SyncClient {
         Ok((o + e) as usize)
     }
 
+    /// Clears stale `transcript_backfill` events on the remote server so a clean re-backfill replaces them.
+    /// When `machine_id` is `Some`, only events from that machine are removed.
+    ///
+    /// # Errors
+    /// Returns [`SyncError`] on transport or HTTP errors.
+    pub async fn reset_remote_backfill(
+        &self,
+        machine_id: Option<&str>,
+    ) -> Result<usize, SyncError> {
+        let mut req = self
+            .http
+            .post(format!("{}/api/v1/events/reset-backfill", self.base_url))
+            .bearer_auth(&self.token);
+        if let Some(mid) = machine_id {
+            req = req.query(&[("machine_id", mid)]);
+        }
+        let resp = req.send().await?;
+        let val: serde_json::Value = check_json(resp).await?;
+        Ok(val.get("deleted").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+    }
+
     /// Sends a heartbeat describing this machine and its detected harnesses.
     ///
     /// # Errors
@@ -373,6 +394,7 @@ pub async fn sync_vault_with_server(
                     tombstones: Vec::new(),
                     legal_gate_components: Vec::new(),
                     machine_name: cfg.machine_name.clone(),
+                    groups: Vec::new(),
                 })
                 .await?;
             report.pushed += push_resp.applied;
@@ -385,6 +407,7 @@ pub async fn sync_vault_with_server(
     if !pending.is_empty()
         || !local_manifest.tombstones.is_empty()
         || !local_manifest.legal_gate_components.is_empty()
+        || !local_manifest.groups.is_empty()
     {
         let push_resp = client
             .push(&PushRequest {
@@ -392,6 +415,7 @@ pub async fn sync_vault_with_server(
                 tombstones: local_manifest.tombstones.clone(),
                 legal_gate_components: local_manifest.legal_gate_components.clone(),
                 machine_name: cfg.machine_name.clone(),
+                groups: local_manifest.groups.clone(),
             })
             .await?;
         report.pushed += push_resp.applied;
@@ -431,6 +455,28 @@ pub async fn sync_vault_with_server(
 
     for tomb in &remote_manifest.tombstones {
         vault.add_tombstone(tomb.clone())?;
+    }
+
+    if !remote_manifest.groups.is_empty() {
+        let mut lm = vault.load_manifest()?;
+        let mut changed = false;
+        for rg in &remote_manifest.groups {
+            match lm.groups.iter_mut().find(|g| g.id == rg.id) {
+                Some(cur) if rg.updated_at > cur.updated_at => {
+                    *cur = rg.clone();
+                    changed = true;
+                }
+                None => {
+                    lm.groups.push(rg.clone());
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            lm.groups.sort_by(|a, b| a.id.cmp(&b.id));
+            vault.save_manifest(&lm)?;
+        }
     }
 
     if report.pulled > 0 || !remote_manifest.tombstones.is_empty() {
@@ -507,6 +553,7 @@ pub fn resolve_conflict(
                         clients: None,
                         os: None,
                         delivery: sm_core::SkillDelivery::Native,
+                        enabled: true,
                         visibility: sm_core::Visibility::Private,
                         license: None,
                         origin: sm_core::Origin::Local,
@@ -552,6 +599,7 @@ pub fn resolve_conflict(
                         clients: None,
                         os: None,
                         delivery: sm_core::SkillDelivery::Native,
+                        enabled: true,
                         visibility: sm_core::Visibility::Private,
                         license: fm.license,
                         origin: sm_core::Origin::Local,

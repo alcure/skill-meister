@@ -89,7 +89,7 @@ pub fn build_apply_plan(
                     let roots = skill_roots_for_harness(home, *h, omp_agent_dir);
                     for root in roots {
                         let target = root.join(&meta.id);
-                        if allowed && meta.delivery == SkillDelivery::Native {
+                        if allowed && meta.enabled && meta.delivery == SkillDelivery::Native {
                             push_link_or_copy(
                                 &mut plan,
                                 h.as_str(),
@@ -141,8 +141,18 @@ pub fn build_apply_plan(
                 }
                 if let Some(src_file) = entry_bundle_file(vault, meta) {
                     let target = agent_root.join(dest);
-                    // legal-gate.ts resolves ../../catalogo.json relative to its checkout; preserve valid OMP-Skills links.
-                    if meta.kind == ArtifactKind::Extension
+                    if !meta.enabled {
+                        if is_managed_or_legacy_omp(&target, vault.root()) {
+                            plan.ops.push(PlannedOp {
+                                op: "archive".to_owned(),
+                                client: "omp-disabled".to_owned(),
+                                artifact_id: meta.id.clone(),
+                                source: None,
+                                target,
+                                relative: false,
+                            });
+                        }
+                    } else if meta.kind == ArtifactKind::Extension
                         && target.file_name().and_then(|n| n.to_str()) == Some("legal-gate.ts")
                         && is_valid_omp_skills_link(&target)
                     {
@@ -699,6 +709,7 @@ mod tests {
             clients: None,
             os: None,
             delivery,
+            enabled: true,
             visibility: Visibility::Private,
             license: None,
             origin: Origin::Local,

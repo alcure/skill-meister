@@ -2163,8 +2163,12 @@ dependencies = [
  "crossterm 0.29.0",
  "ratatui",
  "sm-core",
+ "sm-harnesses",
  "sm-store",
+ "sm-sync",
  "sm-vault",
+ "tempfile",
+ "tokio",
  "unicode-width 0.2.0",
 ]
 

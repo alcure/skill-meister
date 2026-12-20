@@ -419,6 +419,9 @@ pub struct ArtifactMeta {
     /// Delivery mode controlling prompt-token overhead.
     #[serde(default)]
     pub delivery: SkillDelivery,
+    /// Whether this artifact is active and materialized into harness roots.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     /// Visibility/redistribution classification.
     #[serde(default)]
     pub visibility: Visibility,
@@ -468,6 +471,76 @@ pub struct ArtifactMeta {
 
 fn default_collection() -> String {
     "general".to_owned()
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Logical user-defined group of skills that can be enabled, disabled, or switched together.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillGroup {
+    /// Unique slug identifier.
+    pub id: String,
+    /// Human-readable group name.
+    pub name: String,
+    /// Short purpose description.
+    #[serde(default)]
+    pub description: String,
+    /// Whether the group is currently enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Member skill IDs belonging to this group.
+    #[serde(default)]
+    pub members: Vec<String>,
+    /// Last modification timestamp (RFC 3339 UTC).
+    #[serde(default = "now_rfc3339")]
+    pub updated_at: String,
+}
+
+/// Recommended lifecycle action surfaced by the cleanup advisor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecommendationAction {
+    /// Move from native catalog to on-demand to save prompt tokens while keeping it searchable.
+    SwitchOnDemand,
+    /// Disable the skill across harnesses while keeping it safely in the Vault.
+    Disable,
+    /// Candidate for removal after being disabled and unused.
+    ConsiderRemove,
+}
+
+impl RecommendationAction {
+    /// Canonical string identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SwitchOnDemand => "switch_on_demand",
+            Self::Disable => "disable",
+            Self::ConsiderRemove => "consider_remove",
+        }
+    }
+}
+
+/// Explainable cleanup suggestion generated from real usage and outcome telemetry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillRecommendation {
+    /// Skill identifier.
+    pub skill_id: String,
+    /// Suggested action.
+    pub action: RecommendationAction,
+    /// Concise human explanation.
+    pub reason: String,
+    /// Total observed usage events.
+    pub use_count: u64,
+    /// Last observed usage timestamp, if any.
+    pub last_use: Option<String>,
+    /// Estimated prompt-catalog tokens per turn.
+    pub catalog_tokens: u64,
+    /// Prompt tokens reclaimed immediately if applied.
+    pub reclaimable_tokens: u64,
+    /// Collection name.
+    pub collection: String,
 }
 
 /// Returns the current UTC timestamp formatted as RFC 3339 seconds.

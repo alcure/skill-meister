@@ -21,7 +21,8 @@ use walkdir::WalkDir;
 use sm_core::builtin::{BUILTIN_SKILL_MD, BUILTIN_SKILL_NAME};
 use sm_core::frontmatter::parse_frontmatter;
 use sm_core::model::{
-    ArtifactKind, ArtifactMeta, Origin, SkillDelivery, Tombstone, Visibility, now_rfc3339,
+    ArtifactKind, ArtifactMeta, Origin, SkillDelivery, SkillGroup, Tombstone, Visibility,
+    now_rfc3339,
 };
 use sm_core::tokens::{TokenEstimate, estimate_artifact_tokens};
 
@@ -49,6 +50,9 @@ pub struct VaultManifest {
     /// Retired artifact tombstones propagated across machines.
     #[serde(default)]
     pub tombstones: Vec<Tombstone>,
+    /// User-defined logical skill groups for bulk enable/disable/delivery management.
+    #[serde(default)]
+    pub groups: Vec<SkillGroup>,
 }
 
 const fn default_version() -> u32 {
@@ -63,6 +67,7 @@ impl Default for VaultManifest {
             backup_remote: None,
             legal_gate_components: Vec::new(),
             tombstones: Vec::new(),
+            groups: Vec::new(),
         }
     }
 }
@@ -185,6 +190,171 @@ impl Vault {
         Ok(())
     }
 
+    /// Lists all user-defined skill groups stored in `vault.toml`.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if reading `vault.toml` fails.
+    pub fn list_groups(&self) -> Result<Vec<SkillGroup>, VaultError> {
+        let mut groups = self.load_manifest()?.groups;
+        groups.sort_by_key(|a| a.name.to_lowercase());
+        Ok(groups)
+    }
+
+    /// Creates or updates a skill group in `vault.toml` and commits to Git.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if validation, writing, or committing fails.
+    pub fn upsert_group(
+        &self,
+        mut group: SkillGroup,
+        commit_msg: &str,
+    ) -> Result<SkillGroup, VaultError> {
+        validate_id(&group.id)?;
+        group.members.sort();
+        group.members.dedup();
+        group.updated_at = now_rfc3339();
+        let mut manifest = self.load_manifest()?;
+        if let Some(slot) = manifest.groups.iter_mut().find(|g| g.id == group.id) {
+            *slot = group.clone();
+        } else {
+            manifest.groups.push(group.clone());
+        }
+        manifest.groups.sort_by(|a, b| a.id.cmp(&b.id));
+        self.save_manifest(&manifest)?;
+        if !commit_msg.is_empty() {
+            self.commit_all(commit_msg)?;
+        }
+        Ok(group)
+    }
+
+    /// Deletes a skill group definition without deleting its member skills.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if reading, writing, or committing fails.
+    pub fn delete_group(&self, group_id: &str, commit_msg: &str) -> Result<bool, VaultError> {
+        let mut manifest = self.load_manifest()?;
+        let before = manifest.groups.len();
+        manifest.groups.retain(|g| g.id != group_id);
+        let removed = manifest.groups.len() < before;
+        if removed {
+            self.save_manifest(&manifest)?;
+            if !commit_msg.is_empty() {
+                self.commit_all(commit_msg)?;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Enables or disables one artifact and commits to Git.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if missing or saving fails.
+    pub fn set_artifact_enabled(
+        &self,
+        kind: ArtifactKind,
+        id: &str,
+        enabled: bool,
+        machine_name: &str,
+    ) -> Result<ArtifactMeta, VaultError> {
+        let mut meta = self.load_meta(kind, id)?;
+        if meta.enabled == enabled {
+            return Ok(meta);
+        }
+        meta.enabled = enabled;
+        meta.base_revision = meta.revision;
+        meta.revision += 1;
+        meta.updated_at = now_rfc3339();
+        meta.updated_by_machine = machine_name.to_owned();
+        let verb = if enabled { "enable" } else { "disable" };
+        self.save_meta(meta, &format!("{verb} {kind}:{id}"))
+    }
+
+    /// Changes delivery mode (`native`/`on_demand`) for one skill and commits to Git.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if missing or saving fails.
+    pub fn set_artifact_delivery(
+        &self,
+        kind: ArtifactKind,
+        id: &str,
+        delivery: SkillDelivery,
+        machine_name: &str,
+    ) -> Result<ArtifactMeta, VaultError> {
+        let mut meta = self.load_meta(kind, id)?;
+        if meta.delivery == delivery {
+            return Ok(meta);
+        }
+        meta.delivery = delivery;
+        meta.base_revision = meta.revision;
+        meta.revision += 1;
+        meta.updated_at = now_rfc3339();
+        meta.updated_by_machine = machine_name.to_owned();
+        self.save_meta(meta, &format!("set delivery {kind}:{id} -> {delivery}"))
+    }
+
+    /// Enables or disables every member skill in a group in one commit.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if group is missing or saving fails.
+    pub fn apply_group_enabled(
+        &self,
+        group_id: &str,
+        enabled: bool,
+        machine_name: &str,
+    ) -> Result<Vec<ArtifactMeta>, VaultError> {
+        let mut manifest = self.load_manifest()?;
+        let Some(group) = manifest.groups.iter_mut().find(|g| g.id == group_id) else {
+            return Err(VaultError::NotFound(format!("group:{group_id}")));
+        };
+        group.enabled = enabled;
+        group.updated_at = now_rfc3339();
+        let members = group.members.clone();
+        self.save_manifest(&manifest)?;
+        let mut updated = Vec::new();
+        for id in members {
+            if let Ok(mut meta) = self.load_meta(ArtifactKind::Skill, &id) {
+                meta.enabled = enabled;
+                meta.base_revision = meta.revision;
+                meta.revision += 1;
+                meta.updated_at = now_rfc3339();
+                meta.updated_by_machine = machine_name.to_owned();
+                updated.push(self.save_meta(meta, "")?);
+            }
+        }
+        let verb = if enabled { "enable" } else { "disable" };
+        self.commit_all(&format!("{verb} group {group_id}"))?;
+        Ok(updated)
+    }
+
+    /// Switches delivery mode for every member skill in a group in one commit.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if group is missing or saving fails.
+    pub fn apply_group_delivery(
+        &self,
+        group_id: &str,
+        delivery: SkillDelivery,
+        machine_name: &str,
+    ) -> Result<Vec<ArtifactMeta>, VaultError> {
+        let manifest = self.load_manifest()?;
+        let Some(group) = manifest.groups.iter().find(|g| g.id == group_id) else {
+            return Err(VaultError::NotFound(format!("group:{group_id}")));
+        };
+        let mut updated = Vec::new();
+        for id in &group.members {
+            if let Ok(mut meta) = self.load_meta(ArtifactKind::Skill, id) {
+                meta.delivery = delivery;
+                meta.base_revision = meta.revision;
+                meta.revision += 1;
+                meta.updated_at = now_rfc3339();
+                meta.updated_by_machine = machine_name.to_owned();
+                updated.push(self.save_meta(meta, "")?);
+            }
+        }
+        self.commit_all(&format!("set group {group_id} delivery -> {delivery}"))?;
+        Ok(updated)
+    }
+
     /// Installs the compact mandatory bootstrap skill if absent.
     ///
     /// # Errors
@@ -204,6 +374,7 @@ impl Vault {
             clients: None,
             os: None,
             delivery: SkillDelivery::Native,
+            enabled: true,
             visibility: Visibility::Public,
             license: Some("MIT OR Apache-2.0".to_owned()),
             origin: Origin::Builtin,
@@ -1088,6 +1259,7 @@ mod tests {
             clients: None,
             os: None,
             delivery: SkillDelivery::Native,
+            enabled: true,
             visibility: Visibility::Private,
             license: None,
             origin: Origin::Local,

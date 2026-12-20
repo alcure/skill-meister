@@ -137,6 +137,47 @@ enum Cmd {
         /// Target mode (`native` or `on_demand`).
         mode: String,
     },
+    /// Enable an artifact across target harnesses.
+    Enable {
+        /// Artifact slug.
+        id: String,
+        /// Artifact kind.
+        #[arg(long, default_value = "skill")]
+        kind: ArtifactKind,
+    },
+    /// Disable an artifact across harnesses while keeping it safely in the Vault.
+    Disable {
+        /// Artifact slug.
+        id: String,
+        /// Artifact kind.
+        #[arg(long, default_value = "skill")]
+        kind: ArtifactKind,
+    },
+    /// Retire and remove an artifact from the Vault (records a tombstone).
+    Remove {
+        /// Artifact slug.
+        id: String,
+        /// Artifact kind.
+        #[arg(long, default_value = "skill")]
+        kind: ArtifactKind,
+        /// Optional reason recorded in the tombstone.
+        #[arg(long, default_value = "removed via cli")]
+        reason: String,
+    },
+    /// Show cleanup recommendations based on usage and outcome telemetry.
+    Advisor {
+        /// Idle threshold in days.
+        #[arg(long, default_value_t = 30)]
+        cold_days: u64,
+        /// Automatically move all never-used native skills to on-demand.
+        #[arg(long)]
+        apply_on_demand: bool,
+    },
+    /// Manage logical skill groups (create, list, enable/disable, add/remove members).
+    Group {
+        #[command(subcommand)]
+        action: GroupCmd,
+    },
     /// Check GitHub/Git upstream commits for all imported external skills.
     CheckUpdates,
     /// Display usage stats, cold skills, and per-harness token budgets.
@@ -178,7 +219,11 @@ enum Cmd {
         date: Option<String>,
     },
     /// Scan local session transcripts read-only and import legacy telemetria.py JSONL.
-    Backfill,
+    Backfill {
+        /// Delete prior transcript_backfill events (locally and on server) before re-scanning cleanly.
+        #[arg(long)]
+        reset: bool,
+    },
     /// List or resolve sync conflicts and drift entries.
     Conflicts {
         #[command(subcommand)]
@@ -233,6 +278,36 @@ enum ImportSource {
         #[arg(long, default_value = "private")]
         visibility: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum GroupCmd {
+    /// List all skill groups.
+    List,
+    /// Create or update a skill group.
+    Create {
+        /// Slug ID.
+        id: String,
+        /// Display name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Short description.
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Comma-separated initial skill IDs.
+        #[arg(long, default_value = "")]
+        members: String,
+    },
+    /// Delete a group (member skills stay intact in the Vault).
+    Delete { id: String },
+    /// Enable all member skills in a group.
+    Enable { id: String },
+    /// Disable all member skills in a group.
+    Disable { id: String },
+    /// Add a skill to a group.
+    Add { group: String, skill: String },
+    /// Remove a skill from a group.
+    Remove { group: String, skill: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -625,19 +700,148 @@ async fn main() -> Result<()> {
         Cmd::SetDelivery { id, mode } => {
             let vault = Vault::open_or_init(cfg.effective_vault_dir())?;
             let store = Store::open(&cfg.db_path())?;
-            let mut meta = vault.load_meta(ArtifactKind::Skill, &id)?;
-            meta.delivery = if mode == "on_demand" {
+            let delivery = if mode == "on_demand" {
                 SkillDelivery::OnDemand
             } else {
                 SkillDelivery::Native
             };
-            meta.base_revision = meta.revision;
-            meta.revision += 1;
-            meta.updated_at = now_rfc3339();
-            meta.updated_by_machine = cfg.machine_name.clone();
-            let saved = vault.save_meta(meta, &format!("set delivery {id} -> {mode}"))?;
+            let saved = vault.set_artifact_delivery(
+                ArtifactKind::Skill,
+                &id,
+                delivery,
+                &cfg.machine_name,
+            )?;
             store.upsert_artifact_from_vault(&vault, &saved)?;
             println!("Updated {id} delivery -> {}", saved.delivery);
+        }
+        Cmd::Enable { id, kind } => {
+            let vault = Vault::open_or_init(cfg.effective_vault_dir())?;
+            let store = Store::open(&cfg.db_path())?;
+            let saved = vault.set_artifact_enabled(kind, &id, true, &cfg.machine_name)?;
+            store.upsert_artifact_from_vault(&vault, &saved)?;
+            println!(
+                "Enabled {kind}:{id} (run `skill-meister apply` or `sync --apply` to materialize)."
+            );
+        }
+        Cmd::Disable { id, kind } => {
+            let vault = Vault::open_or_init(cfg.effective_vault_dir())?;
+            let store = Store::open(&cfg.db_path())?;
+            let saved = vault.set_artifact_enabled(kind, &id, false, &cfg.machine_name)?;
+            store.upsert_artifact_from_vault(&vault, &saved)?;
+            println!(
+                "Disabled {kind}:{id} (run `skill-meister apply` to archive active links safely)."
+            );
+        }
+        Cmd::Remove { id, kind, reason } => {
+            let vault = Vault::open_or_init(cfg.effective_vault_dir())?;
+            let store = Store::open(&cfg.db_path())?;
+            vault.remove_artifact(kind, &id, &reason)?;
+            store.rebuild_from_vault(&vault)?;
+            println!("Removed {kind}:{id} and recorded tombstone.");
+        }
+        Cmd::Advisor {
+            cold_days,
+            apply_on_demand,
+        } => {
+            let vault = Vault::open_or_init(cfg.effective_vault_dir())?;
+            let store = Store::open(&cfg.db_path())?;
+            let recs = store.recommendations(cold_days)?;
+            if apply_on_demand {
+                let mut moved = 0usize;
+                for r in &recs {
+                    if r.action == sm_core::RecommendationAction::SwitchOnDemand && r.use_count == 0
+                    {
+                        let saved = vault.set_artifact_delivery(
+                            ArtifactKind::Skill,
+                            &r.skill_id,
+                            SkillDelivery::OnDemand,
+                            &cfg.machine_name,
+                        )?;
+                        store.upsert_artifact_from_vault(&vault, &saved)?;
+                        moved += 1;
+                    }
+                }
+                println!("Moved {moved} never-used skill(s) to on_demand.");
+            } else if cli.json {
+                println!("{}", serde_json::to_string_pretty(&recs)?);
+            } else {
+                for r in recs {
+                    println!(
+                        "{:16} {:30} uses={:<4} reclaim={:>4} tok  {}",
+                        r.action.as_str(),
+                        r.skill_id,
+                        r.use_count,
+                        r.reclaimable_tokens,
+                        r.reason
+                    );
+                }
+            }
+        }
+        Cmd::Group { action } => {
+            let vault = Vault::open_or_init(cfg.effective_vault_dir())?;
+            let store = Store::open(&cfg.db_path())?;
+            match action {
+                GroupCmd::List => {
+                    println!("{}", serde_json::to_string_pretty(&vault.list_groups()?)?);
+                }
+                GroupCmd::Create {
+                    id,
+                    name,
+                    description,
+                    members,
+                } => {
+                    let list: Vec<String> = members
+                        .split(',')
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let grp = vault.upsert_group(
+                        sm_core::SkillGroup {
+                            id: id.clone(),
+                            name: name.unwrap_or_else(|| id.clone()),
+                            description,
+                            enabled: true,
+                            members: list,
+                            updated_at: now_rfc3339(),
+                        },
+                        &format!("upsert group {id}"),
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&grp)?);
+                }
+                GroupCmd::Delete { id } => {
+                    vault.delete_group(&id, &format!("delete group {id}"))?;
+                    println!("Deleted group {id}.");
+                }
+                GroupCmd::Enable { id } => {
+                    let list = vault.apply_group_enabled(&id, true, &cfg.machine_name)?;
+                    store.rebuild_from_vault(&vault)?;
+                    println!("Enabled group {id} ({} skill(s)).", list.len());
+                }
+                GroupCmd::Disable { id } => {
+                    let list = vault.apply_group_enabled(&id, false, &cfg.machine_name)?;
+                    store.rebuild_from_vault(&vault)?;
+                    println!("Disabled group {id} ({} skill(s)).", list.len());
+                }
+                GroupCmd::Add { group, skill } => {
+                    let mut groups = vault.list_groups()?;
+                    let Some(mut g) = groups.drain(..).find(|g| g.id == group) else {
+                        anyhow::bail!("group not found: {group}");
+                    };
+                    g.members.push(skill);
+                    let saved = vault.upsert_group(g, &format!("add member to group {group}"))?;
+                    println!("{}", serde_json::to_string_pretty(&saved)?);
+                }
+                GroupCmd::Remove { group, skill } => {
+                    let mut groups = vault.list_groups()?;
+                    let Some(mut g) = groups.drain(..).find(|g| g.id == group) else {
+                        anyhow::bail!("group not found: {group}");
+                    };
+                    g.members.retain(|m| m != &skill);
+                    let saved =
+                        vault.upsert_group(g, &format!("remove member from group {group}"))?;
+                    println!("{}", serde_json::to_string_pretty(&saved)?);
+                }
+            }
         }
         Cmd::CheckUpdates => {
             let vault = Vault::open_or_init(cfg.effective_vault_dir())?;
@@ -734,8 +938,15 @@ async fn main() -> Result<()> {
             store.record_experiment_batch(&[rec])?;
             println!("Experiment recorded.");
         }
-        Cmd::Backfill => {
+        Cmd::Backfill { reset } => {
             let store = Store::open(&cfg.db_path())?;
+            let mut cleared = 0usize;
+            if reset {
+                cleared = store.clear_backfill_events(None)?;
+                if let Ok(Some(client)) = SyncClient::from_config(&cfg) {
+                    let _ = client.reset_remote_backfill(Some(&cfg.machine_id)).await;
+                }
+            }
             let rep = backfill_transcripts(&home, &store, &cfg.machine_id, &cfg.machine_name)?;
             let (o, e) = import_legacy_telemetria(&home, &store, &cfg.machine_name)?;
             if let Ok(Some(client)) = SyncClient::from_config(&cfg) {
@@ -759,7 +970,7 @@ async fn main() -> Result<()> {
                 }
             }
             println!(
-                "Backfill complete: scanned {} file(s), inserted {} usage event(s), {} legacy outcome(s), {} experiment(s).",
+                "Backfill complete: cleared={cleared}, scanned {} file(s), inserted {} usage event(s), {} legacy outcome(s), {} experiment(s).",
                 rep.files_scanned, rep.events_inserted, o, e
             );
         }
@@ -865,13 +1076,7 @@ async fn main() -> Result<()> {
         Cmd::Tui => {
             let vault = Vault::open_or_init(cfg.effective_vault_dir())?;
             let store = Store::open(&cfg.db_path())?;
-            sm_tui::run_tui(
-                &vault,
-                &store,
-                cfg.privacy.cold_days,
-                &cfg.machine_name,
-                lang,
-            )?;
+            sm_tui::run_tui(&vault, &store, &cfg, &home, lang)?;
         }
         Cmd::Service { action } => match action {
             ServiceCmd::Install => {

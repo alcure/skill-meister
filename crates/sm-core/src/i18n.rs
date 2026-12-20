@@ -170,8 +170,8 @@ mod tests {
     fn resolves_en_and_pt_br_catalogs() {
         let en = I18n::new(Lang::En);
         let pt = I18n::new(Lang::PtBr);
-        assert_eq!(en.t("nav-dashboard"), "Dashboard");
-        assert_eq!(pt.t("nav-dashboard"), "Painel");
+        assert_eq!(en.t("nav-dashboard"), "Overview");
+        assert_eq!(pt.t("nav-dashboard"), "Visão geral");
         assert_eq!(Lang::from_tag("pt-BR,pt;q=0.9,en;q=0.8"), Lang::PtBr);
         assert_eq!(Lang::from_tag("en-US,en;q=0.9"), Lang::En);
     }

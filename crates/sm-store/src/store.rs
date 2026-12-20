@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use sm_core::model::{
     ArtifactKind, ArtifactMeta, ConflictKind, ConflictRecord, ExperimentRecord, ExperimentVerdict,
-    HarnessId, MachineInfo, Origin, OsTarget, OutcomeRecord, OutcomeResult, SkillDelivery,
-    Tombstone, UsageEvent, Visibility, now_rfc3339,
+    HarnessId, MachineInfo, Origin, OsTarget, OutcomeRecord, OutcomeResult, RecommendationAction,
+    SkillDelivery, SkillRecommendation, Tombstone, UsageEvent, Visibility, now_rfc3339,
 };
 use sm_vault::Vault;
 
@@ -39,10 +39,14 @@ pub struct ArtifactFilter {
     pub harness: Option<HarnessId>,
     /// Optional delivery filter.
     pub delivery: Option<SkillDelivery>,
+    /// Optional enabled/disabled filter.
+    pub enabled: Option<bool>,
     /// Optional visibility filter.
     pub visibility: Option<Visibility>,
     /// Only return artifacts with an upstream update available.
     pub updates_only: bool,
+    /// Optional explicit allowlist of IDs (e.g., members of a skill group).
+    pub only_ids: Option<Vec<String>>,
 }
 
 /// Combined catalog metadata + token estimates + usage aggregates.
@@ -109,9 +113,11 @@ pub struct HarnessBudgetRow {
     pub native_skills: u64,
     /// Number of skills kept on-demand (0 prompt tokens).
     pub on_demand_skills: u64,
+    /// Number of disabled skills (0 prompt tokens).
+    pub disabled_skills: u64,
     /// Estimated active catalog tokens injected on every turn.
     pub active_catalog_tokens: u64,
-    /// Estimated tokens saved by switching skills to on-demand.
+    /// Estimated tokens saved by switching skills to on-demand or disabling them.
     pub saved_catalog_tokens: u64,
 }
 
@@ -194,12 +200,16 @@ pub struct DashboardStats {
     pub native_skills: u64,
     /// Skills set to on-demand.
     pub on_demand_skills: u64,
+    /// Skills currently disabled.
+    pub disabled_skills: u64,
     /// Skills idle beyond cold window.
     pub cold_skills: u64,
-    /// Total estimated catalog tokens across native skills.
+    /// Total estimated catalog tokens across active native skills.
     pub active_catalog_tokens: u64,
-    /// Total estimated catalog tokens saved by on-demand skills.
+    /// Total estimated catalog tokens saved by on-demand or disabled skills.
     pub saved_catalog_tokens: u64,
+    /// Active native prompt tokens that could be reclaimed from idle/unused skills.
+    pub reclaimable_tokens: u64,
     /// Open sync conflicts and drift entries.
     pub open_conflicts: u64,
     /// External skills with upstream updates available.
@@ -618,12 +628,22 @@ impl Store {
             {
                 continue;
             }
+            if let Some(en) = filter.enabled
+                && meta.enabled != en
+            {
+                continue;
+            }
             if let Some(v) = filter.visibility
                 && meta.visibility != v
             {
                 continue;
             }
             if filter.updates_only && !meta.origin.has_update() {
+                continue;
+            }
+            if let Some(ref ids) = filter.only_ids
+                && !ids.iter().any(|id| id == &meta.id)
+            {
                 continue;
             }
 
@@ -734,10 +754,16 @@ impl Store {
         for harness in HarnessId::ALL {
             let mut native_skills = 0u64;
             let mut on_demand_skills = 0u64;
+            let mut disabled_skills = 0u64;
             let mut active_catalog_tokens = 0u64;
             let mut saved_catalog_tokens = 0u64;
             for row in &artifacts {
                 if row.meta.kind != ArtifactKind::Skill || !row.meta.allows_harness(*harness) {
+                    continue;
+                }
+                if !row.meta.enabled {
+                    disabled_skills += 1;
+                    saved_catalog_tokens += row.catalog_tokens;
                     continue;
                 }
                 match row.meta.delivery {
@@ -755,6 +781,7 @@ impl Store {
                 harness: *harness,
                 native_skills,
                 on_demand_skills,
+                disabled_skills,
                 active_catalog_tokens,
                 saved_catalog_tokens,
             });
@@ -778,18 +805,26 @@ impl Store {
             }
             if row.meta.kind == ArtifactKind::Skill {
                 stats.total_skills += 1;
-                match row.meta.delivery {
-                    SkillDelivery::Native => {
-                        stats.native_skills += 1;
-                        stats.active_catalog_tokens += row.catalog_tokens;
+                if !row.meta.enabled {
+                    stats.disabled_skills += 1;
+                    stats.saved_catalog_tokens += row.catalog_tokens;
+                } else {
+                    match row.meta.delivery {
+                        SkillDelivery::Native => {
+                            stats.native_skills += 1;
+                            stats.active_catalog_tokens += row.catalog_tokens;
+                            if row.is_cold || row.use_count == 0 {
+                                stats.reclaimable_tokens += row.catalog_tokens;
+                            }
+                        }
+                        SkillDelivery::OnDemand => {
+                            stats.on_demand_skills += 1;
+                            stats.saved_catalog_tokens += row.catalog_tokens;
+                        }
                     }
-                    SkillDelivery::OnDemand => {
-                        stats.on_demand_skills += 1;
-                        stats.saved_catalog_tokens += row.catalog_tokens;
+                    if row.is_cold {
+                        stats.cold_skills += 1;
                     }
-                }
-                if row.is_cold {
-                    stats.cold_skills += 1;
                 }
             }
         }
@@ -805,6 +840,122 @@ impl Store {
         stats.total_machines =
             conn.query_row("SELECT COUNT(*) FROM machines", [], |r| r.get::<_, i64>(0))? as u64;
         Ok(stats)
+    }
+
+    /// Generates explainable cleanup recommendations based on usage and outcome history.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub fn recommendations(&self, cold_days: u64) -> Result<Vec<SkillRecommendation>, StoreError> {
+        let rows = self.list_artifacts(
+            &ArtifactFilter {
+                kind: Some(ArtifactKind::Skill),
+                ..Default::default()
+            },
+            cold_days,
+        )?;
+        let outcomes = self.outcome_summary(90).unwrap_or_default();
+        let outcome_map: HashMap<&str, &OutcomeSkillSummary> = outcomes
+            .skills
+            .iter()
+            .map(|o| (o.skill.as_str(), o))
+            .collect();
+
+        let mut recs = Vec::new();
+        for row in rows {
+            if row.meta.origin == Origin::Builtin {
+                continue;
+            }
+            let oc = outcome_map.get(row.meta.id.as_str()).copied();
+            let high_rework = oc.is_some_and(|o| o.total >= 3 && o.taxa_retrabalho >= 0.45);
+            let rec = if !row.meta.enabled && row.use_count == 0 {
+                Some((
+                    RecommendationAction::ConsiderRemove,
+                    "Disabled and never used across synced machines.".to_owned(),
+                    0u64,
+                ))
+            } else if row.meta.enabled && high_rework {
+                let pct = oc.map_or(0.0, |o| o.taxa_retrabalho * 100.0);
+                Some((
+                    RecommendationAction::Disable,
+                    format!("High rework or revert rate ({pct:.0}% over 90 days)."),
+                    if row.meta.delivery == SkillDelivery::Native {
+                        row.catalog_tokens
+                    } else {
+                        0
+                    },
+                ))
+            } else if row.meta.enabled
+                && row.meta.delivery == SkillDelivery::Native
+                && row.use_count == 0
+            {
+                Some((
+                    RecommendationAction::SwitchOnDemand,
+                    "Never used yet. Move to on-demand to reclaim prompt tokens while keeping it searchable.".to_owned(),
+                    row.catalog_tokens,
+                ))
+            } else if row.meta.enabled && row.meta.delivery == SkillDelivery::Native && row.is_cold
+            {
+                Some((
+                    RecommendationAction::SwitchOnDemand,
+                    format!(
+                        "Idle for more than {cold_days} days. Move to on-demand to save prompt tokens."
+                    ),
+                    row.catalog_tokens,
+                ))
+            } else if row.meta.enabled
+                && row.meta.delivery == SkillDelivery::OnDemand
+                && row.use_count == 0
+            {
+                Some((
+                    RecommendationAction::Disable,
+                    "On-demand and never accessed. Safe candidate to disable.".to_owned(),
+                    0,
+                ))
+            } else {
+                None
+            };
+
+            if let Some((action, reason, reclaimable_tokens)) = rec {
+                recs.push(SkillRecommendation {
+                    skill_id: row.meta.id,
+                    action,
+                    reason,
+                    use_count: row.use_count,
+                    last_use: row.last_use,
+                    catalog_tokens: row.catalog_tokens,
+                    reclaimable_tokens,
+                    collection: row.meta.collection,
+                });
+            }
+        }
+
+        recs.sort_by(|a, b| {
+            b.reclaimable_tokens
+                .cmp(&a.reclaimable_tokens)
+                .then(a.use_count.cmp(&b.use_count))
+                .then(a.skill_id.cmp(&b.skill_id))
+        });
+        Ok(recs)
+    }
+
+    /// Removes only `transcript_backfill` usage events so clean re-backfill does not affect live hooks.
+    /// When `machine_id` is `Some`, only rows originating from that machine are cleared.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub fn clear_backfill_events(&self, machine_id: Option<&str>) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().expect("store lock poisoned");
+        match machine_id {
+            Some(mid) => Ok(conn.execute(
+                "DELETE FROM usage_events WHERE source = 'transcript_backfill' AND machine_id = ?1",
+                params![mid],
+            )?),
+            None => Ok(conn.execute(
+                "DELETE FROM usage_events WHERE source = 'transcript_backfill'",
+                [],
+            )?),
+        }
     }
 
     /// Inserts outcome records idempotently.

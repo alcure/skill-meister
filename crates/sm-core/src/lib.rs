@@ -14,7 +14,7 @@ pub use i18n::{I18n, Lang};
 pub use model::{
     ArtifactKind, ArtifactMeta, ConflictKind, ConflictRecord, DriftEntry, DriftKind,
     ExperimentRecord, ExperimentVerdict, HarnessId, MachineInfo, Origin, OsTarget, OutcomeRecord,
-    OutcomeResult, SkillDelivery, Tombstone, UsageEvent, UsageSource, Visibility,
-    hash_project_path, is_valid_slug, short_sha256,
+    OutcomeResult, RecommendationAction, SkillDelivery, SkillGroup, SkillRecommendation, Tombstone,
+    UsageEvent, UsageSource, Visibility, hash_project_path, is_valid_slug, short_sha256,
 };
 pub use tokens::TokenEstimate;

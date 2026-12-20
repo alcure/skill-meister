@@ -140,6 +140,7 @@ impl McpServer {
                             "description": r.meta.description,
                             "collection": r.meta.collection,
                             "delivery": r.meta.delivery.as_str(),
+                            "enabled": r.meta.enabled,
                             "catalog_tokens": r.catalog_tokens,
                             "use_count": r.use_count,
                             "last_use": r.last_use,
@@ -243,6 +244,7 @@ impl McpServer {
                         clients: None,
                         os: None,
                         delivery: SkillDelivery::Native,
+                        enabled: true,
                         visibility: Visibility::Private,
                         license: fm.license,
                         origin: Origin::Local,
@@ -328,34 +330,37 @@ impl McpServer {
                     .get("id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| "missing 'id'".to_owned())?;
-                let mode = args
-                    .get("delivery")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing 'delivery'".to_owned())?;
-                let delivery = match mode {
-                    "native" => SkillDelivery::Native,
-                    "on_demand" => SkillDelivery::OnDemand,
-                    other => return Err(format!("invalid delivery mode: {other}")),
-                };
                 let mut meta = self
                     .vault
                     .load_meta(ArtifactKind::Skill, id)
                     .map_err(|e| e.to_string())?;
-                meta.delivery = delivery;
+                if let Some(mode) = args.get("delivery").and_then(Value::as_str) {
+                    meta.delivery = match mode {
+                        "native" => SkillDelivery::Native,
+                        "on_demand" => SkillDelivery::OnDemand,
+                        other => return Err(format!("invalid delivery mode: {other}")),
+                    };
+                }
+                if let Some(en) = args.get("enabled").and_then(Value::as_bool) {
+                    meta.enabled = en;
+                }
                 meta.base_revision = meta.revision;
                 meta.revision += 1;
                 meta.updated_at = now_rfc3339();
                 meta.updated_by_machine = self.machine_name.clone();
                 let saved = self
                     .vault
-                    .save_meta(meta, &format!("set delivery {id} -> {delivery}"))
+                    .save_meta(meta, &format!("update lifecycle {id}"))
                     .map_err(|e| e.to_string())?;
                 self.store
                     .upsert_artifact_from_vault(&self.vault, &saved)
                     .map_err(|e| e.to_string())?;
-                Ok(
-                    json!({ "id": saved.id, "delivery": saved.delivery.as_str(), "revision": saved.revision }),
-                )
+                Ok(json!({
+                    "id": saved.id,
+                    "delivery": saved.delivery.as_str(),
+                    "enabled": saved.enabled,
+                    "revision": saved.revision
+                }))
             }
             "skill_outcome_record" => {
                 let skill = args
@@ -478,13 +483,14 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "skill_set_delivery",
-            "description": "Switch a skill between native (in prompt catalog) and on_demand (0 prompt tokens).",
+            "description": "Switch a skill between native/on_demand or enable/disable it across harnesses.",
             "inputSchema": {
                 "type": "object",
-                "required": ["id", "delivery"],
+                "required": ["id"],
                 "properties": {
                     "id": { "type": "string" },
-                    "delivery": { "type": "string", "enum": ["native", "on_demand"] }
+                    "delivery": { "type": "string", "enum": ["native", "on_demand"] },
+                    "enabled": { "type": "boolean" }
                 }
             }
         }),

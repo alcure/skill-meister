@@ -225,6 +225,7 @@ pub async fn import_github_repo(
                 clients: clients.clone(),
                 os: None,
                 delivery: SkillDelivery::Native,
+                enabled: true,
                 visibility,
                 license: skill.license,
                 origin,

@@ -126,7 +126,7 @@ fn scan_transcript_file(
         let reader = BufReader::new(file);
         let mut lines_buf = String::new();
         for line in reader.lines().take(25_000).flatten() {
-            if line.contains("SKILL.md") || line.contains("\"Skill\"") {
+            if is_actionable_transcript_line(&line) {
                 lines_buf.push_str(&line);
                 lines_buf.push('\n');
             }
@@ -144,7 +144,7 @@ fn scan_transcript_file(
 
     let mut events = Vec::new();
     for (idx, line) in text.lines().enumerate() {
-        if !line.contains("SKILL.md") && !line.contains("\"Skill\"") {
+        if !is_actionable_transcript_line(line) {
             continue;
         }
         let ts = serde_json::from_str::<Value>(line)
@@ -202,6 +202,30 @@ fn scan_transcript_file(
         }
     }
     events
+}
+
+fn is_actionable_transcript_line(line: &str) -> bool {
+    if !line.contains("SKILL.md") && !line.contains("\"Skill\"") {
+        return false;
+    }
+    // Skip injected skill catalogs and system reminders so passive listings never inflate counts.
+    if line.contains("<system-reminder>")
+        || line.contains("<available_skills>")
+        || line.contains("The following skills are available")
+        || line.contains("## Available skills")
+        || line.contains("available_skills")
+    {
+        return false;
+    }
+    line.contains("\"tool_use\"")
+        || line.contains("\"toolCall\"")
+        || line.contains("\"function_call\"")
+        || line.contains("\"custom_tool_call\"")
+        || line.contains("\"read_file\"")
+        || line.contains("\"view_file\"")
+        || line.contains("\"Read\"")
+        || line.contains("\"Skill\"")
+        || line.contains("User invoked the ")
 }
 
 fn scan_opencode_db(db_path: &Path, machine_id: &str, machine_name: &str) -> Vec<UsageEvent> {
@@ -354,4 +378,27 @@ pub fn import_legacy_telemetria(
     let o = store.record_outcome_batch(&outcomes)?;
     let e = store.record_experiment_batch(&experiments)?;
     Ok((o, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backfill_filters_system_reminders_and_keeps_real_tool_reads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("session.jsonl");
+        let reminder = r#"{"timestamp":"2026-12-20T10:00:00Z","content":"<system-reminder><skills>- pdf: /home/u/.claude/skills/pdf/SKILL.md</skills></system-reminder>"}"#;
+        let real_read = r#"{"timestamp":"2026-12-20T10:05:00Z","type":"tool_use","name":"read_file","input":{"path":"/home/u/.claude/skills/rust-best-practices/SKILL.md"}}"#;
+        let real_skill = r#"{"timestamp":"2026-12-20T10:06:00Z","type":"tool_use","name":"Skill","input":{"skill":"visual-law"}}"#;
+        fs::write(&file, format!("{reminder}\n{real_read}\n{real_skill}\n")).unwrap();
+        let evs = scan_transcript_file(&file, HarnessId::Claude, false, "m1", "test");
+        let ids: Vec<&str> = evs.iter().map(|e| e.skill_id.as_str()).collect();
+        assert!(
+            !ids.contains(&"pdf"),
+            "reminder catalog must not count: {ids:?}"
+        );
+        assert!(ids.contains(&"rust-best-practices"));
+        assert!(ids.contains(&"visual-law"));
+    }
 }

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use sm_core::model::{
     ArtifactKind, ArtifactMeta, ConflictKind, ConflictRecord, ExperimentRecord, OutcomeRecord,
-    Tombstone, UsageEvent, now_rfc3339,
+    SkillGroup, Tombstone, UsageEvent, now_rfc3339,
 };
 use sm_store::Store;
 use sm_vault::Vault;
@@ -53,6 +53,9 @@ pub struct SyncManifest {
     /// Optional component list for conditional gate bundles.
     #[serde(default)]
     pub legal_gate_components: Vec<String>,
+    /// User-defined skill groups synced across machines.
+    #[serde(default)]
+    pub groups: Vec<SkillGroup>,
 }
 
 /// Full serialized artifact bundle sent during sync push/pull.
@@ -78,6 +81,9 @@ pub struct PushRequest {
     /// Machine performing the push.
     #[serde(default)]
     pub machine_name: String,
+    /// Skill groups to merge (latest `updated_at` wins).
+    #[serde(default)]
+    pub groups: Vec<SkillGroup>,
 }
 
 /// Response returned by `/api/v1/sync/push`.
@@ -105,6 +111,9 @@ pub struct PullResponse {
     pub bundles: Vec<PushBundle>,
     /// Current server tombstones.
     pub tombstones: Vec<Tombstone>,
+    /// Current server skill groups.
+    #[serde(default)]
+    pub groups: Vec<SkillGroup>,
 }
 
 /// Batch of usage events sent to `/api/v1/events/batch`.
@@ -169,6 +178,7 @@ pub fn build_manifest(vault: &Vault) -> Result<SyncManifest, SyncError> {
         entries,
         tombstones: manifest.tombstones,
         legal_gate_components: manifest.legal_gate_components,
+        groups: manifest.groups,
     })
 }
 
@@ -260,6 +270,22 @@ pub fn apply_server_push(
         }
     }
 
+    for g in &req.groups {
+        let mut manifest = vault.load_manifest()?;
+        match manifest.groups.iter_mut().find(|cur| cur.id == g.id) {
+            Some(existing) if g.updated_at > existing.updated_at => {
+                *existing = g.clone();
+                vault.save_manifest(&manifest)?;
+            }
+            None => {
+                manifest.groups.push(g.clone());
+                manifest.groups.sort_by(|a, b| a.id.cmp(&b.id));
+                vault.save_manifest(&manifest)?;
+            }
+            _ => {}
+        }
+    }
+
     for t in &req.tombstones {
         vault.add_tombstone(t.clone())?;
     }
@@ -288,6 +314,7 @@ mod tests {
             clients: None,
             os: None,
             delivery: SkillDelivery::Native,
+            enabled: true,
             visibility: Visibility::Private,
             license: None,
             origin: Origin::Local,
