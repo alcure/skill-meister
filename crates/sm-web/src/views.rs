@@ -131,7 +131,13 @@ pub fn layout(i18n: &I18n, active: &str, title: &str, body: &str) -> String {
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <a class="brand" href="/">{BRAND_ICON_IMG}<span>{}</span></a>
+      <div class="brand-group">
+        <a class="brand" href="/">{BRAND_ICON_IMG}<span>{}</span></a>
+        <div class="history-nav" role="group" aria-label="{}">
+          <button type="button" class="hist-btn" data-history-back aria-label="{}" title="{}"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3L5 8l5 5"/></svg></button>
+          <button type="button" class="hist-btn" data-history-forward aria-label="{}" title="{}"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3l5 5-5 5"/></svg></button>
+        </div>
+      </div>
       <nav class="nav" aria-label="Primary">{nav}</nav>
       <div class="nav-tools">
         <button id="sm-theme-toggle" class="btn btn-ghost btn-sm" type="button" title="{}">{}</button>
@@ -148,6 +154,11 @@ pub fn layout(i18n: &I18n, active: &str, title: &str, body: &str) -> String {
         esc(title),
         esc(&i18n.t("app-name")),
         esc(&i18n.t("app-name")),
+        tr(lang, "Page history", "Histórico de navegação"),
+        tr(lang, "Back", "Voltar"),
+        tr(lang, "Back", "Voltar"),
+        tr(lang, "Forward", "Avançar"),
+        tr(lang, "Forward", "Avançar"),
         tr(lang, "Toggle theme", "Alternar tema"),
         tr(lang, "Theme", "Tema"),
         other_lang.0,
@@ -510,20 +521,29 @@ pub fn catalog_page(
     let table_rows = rows
         .iter()
         .map(|r| {
-            let state_html = if !r.meta.enabled {
-                format!(
-                    "<span class=\"state-dot state-disabled\">{}</span>",
-                    tr(lang, "Disabled", "Desativada")
+            let (state_sort, state_html) = if !r.meta.enabled {
+                (
+                    "3",
+                    format!(
+                        "<span class=\"state-dot state-disabled\">{}</span>",
+                        tr(lang, "Disabled", "Desativada")
+                    ),
                 )
             } else if r.meta.delivery == SkillDelivery::OnDemand {
-                format!(
-                    "<span class=\"state-dot state-ondemand\">{}</span>",
-                    tr(lang, "On-demand", "Sob demanda")
+                (
+                    "2",
+                    format!(
+                        "<span class=\"state-dot state-ondemand\">{}</span>",
+                        tr(lang, "On-demand", "Sob demanda")
+                    ),
                 )
             } else {
-                format!(
-                    "<span class=\"state-dot state-active\">{}</span>",
-                    tr(lang, "Active", "Ativa")
+                (
+                    "1",
+                    format!(
+                        "<span class=\"state-dot state-active\">{}</span>",
+                        tr(lang, "Active", "Ativa")
+                    ),
                 )
             };
             let toggle_btn = if r.meta.enabled {
@@ -557,7 +577,7 @@ pub fn catalog_page(
                 String::new()
             };
             format!(
-                "<tr><td><input class=\"sm-row-check\" type=\"checkbox\" form=\"sm-bulk-form\" name=\"ids\" value=\"{}:{}\"></td><td><a href=\"/artifact/{}/{}\"><strong>{}</strong></a><div class=\"desc-clip\">{}</div></td><td>{state_html}</td><td>{}</td><td>{}</td><td>{}</td><td><div class=\"row-actions\">{toggle_btn}{deliv_btn}</div></td></tr>",
+                "<tr><td><input class=\"sm-row-check\" type=\"checkbox\" form=\"sm-bulk-form\" name=\"ids\" value=\"{}:{}\"></td><td><a href=\"/artifact/{}/{}\"><strong>{}</strong></a><div class=\"desc-clip\">{}</div></td><td data-sort-value=\"{state_sort}\">{state_html}</td><td>{}</td><td>{}</td><td>{}</td><td><div class=\"row-actions\">{toggle_btn}{deliv_btn}</div></td></tr>",
                 r.meta.kind.as_str(),
                 esc(&r.meta.id),
                 r.meta.kind.as_str(),
@@ -606,7 +626,7 @@ pub fn catalog_page(
 </form>
 <div class="table-wrap">
   <table>
-    <thead><tr><th style="width:36px"><input id="sm-select-all" type="checkbox" aria-label="{}"></th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead>
+    <thead><tr><th data-nosort style="width:36px"><input id="sm-select-all" type="checkbox" aria-label="{}"></th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th data-nosort>{}</th></tr></thead>
     <tbody>{}</tbody>
   </table>
 </div>"#,
@@ -716,7 +736,7 @@ pub fn advisor_page(
 {notice_html}
 <div class="table-wrap">
   <table>
-    <thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead>
+    <thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th data-nosort>{}</th></tr></thead>
     <tbody>{}</tbody>
   </table>
 </div>"#,
@@ -841,7 +861,7 @@ pub fn groups_page(
 </section>
 <div class="table-wrap">
   <table>
-    <thead><tr><th>{}</th><th>{}</th><th>Skills</th><th>{}</th><th>{}</th></tr></thead>
+    <thead><tr><th>{}</th><th>{}</th><th>Skills</th><th>{}</th><th data-nosort>{}</th></tr></thead>
     <tbody>{}</tbody>
   </table>
 </div>"#,
@@ -1074,7 +1094,7 @@ pub fn editor_page(
   <h2>{}</h2>
   <div class="table-wrap">
     <table>
-      <thead><tr><th>Commit</th><th>{}</th><th>{}</th><th>{}</th></tr></thead>
+      <thead><tr><th>Commit</th><th>{}</th><th>{}</th><th data-nosort>{}</th></tr></thead>
       <tbody>{}</tbody>
     </table>
   </div>
@@ -1288,7 +1308,7 @@ pub fn projects_page(
 {notice_html}
 <div class="table-wrap mb-16">
   <table>
-    <thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead>
+    <thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th data-nosort>{}</th></tr></thead>
     <tbody>{rows}</tbody>
   </table>
 </div>
@@ -2022,7 +2042,7 @@ pub fn machines_page(
   </form>
   <div class="table-wrap">
     <table>
-      <thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead>
+      <thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th data-nosort>{}</th></tr></thead>
       <tbody>{t_rows}</tbody>
     </table>
   </div>

@@ -18,35 +18,276 @@
     });
   }
 
-  // Confirm buttons for destructive actions.
-  document.querySelectorAll("[data-confirm]").forEach(function (el) {
-    el.addEventListener("click", function (e) {
-      if (!window.confirm(el.getAttribute("data-confirm"))) {
-        e.preventDefault();
-      }
-    });
+  // Delegated Back/Forward history navigation buttons (essential in app-mode windows).
+  document.addEventListener("click", function (e) {
+    if (e.target.closest("[data-history-back]")) {
+      window.history.back();
+    } else if (e.target.closest("[data-history-forward]")) {
+      window.history.forward();
+    }
   });
 
-  // Select-all checkbox for catalog bulk actions.
-  const selAll = document.getElementById("sm-select-all");
-  if (selAll) {
-    selAll.addEventListener("change", function () {
+  // Delegated confirm buttons for destructive actions (survives in-place DOM updates).
+  document.addEventListener("click", function (e) {
+    const el = e.target.closest("[data-confirm]");
+    if (el && !window.confirm(el.getAttribute("data-confirm"))) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  });
+
+  // Delegated select-all checkbox for catalog bulk actions.
+  document.addEventListener("change", function (e) {
+    if (e.target && e.target.id === "sm-select-all") {
+      const checked = e.target.checked;
       document.querySelectorAll(".sm-row-check").forEach(function (cb) {
-        cb.checked = selAll.checked;
+        cb.checked = checked;
       });
+    }
+  });
+
+  // Delegated copy token button.
+  document.addEventListener("click", function (e) {
+    const btn = e.target.closest("[data-copy-target]");
+    if (!btn) return;
+    const target = document.getElementById(btn.getAttribute("data-copy-target"));
+    if (target && navigator.clipboard) {
+      navigator.clipboard.writeText(target.textContent.trim()).then(function () {
+        btn.textContent = isPt ? "Copiado" : "Copied";
+      });
+    }
+  });
+
+  // Subtle status toast for in-place actions.
+  let toastTimer = null;
+  function showToast(msg, isError) {
+    let el = document.getElementById("sm-toast");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "sm-toast";
+      el.className = "sm-toast";
+      el.setAttribute("role", "status");
+      el.setAttribute("aria-live", "polite");
+      document.body.appendChild(el);
+    }
+    el.textContent = msg;
+    el.classList.toggle("sm-toast-err", !!isError);
+    el.classList.add("open");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () {
+      el.classList.remove("open");
+    }, 1800);
+  }
+
+  // Client-side sortable tables with asc/desc toggle and per-page persistence.
+  function sortKeyForTable(tableIdx) {
+    return "sm-sort:" + window.location.pathname + ":" + tableIdx;
+  }
+
+  function extractCellValue(td) {
+    if (!td) return "";
+    if (td.hasAttribute("data-sort-value")) {
+      return td.getAttribute("data-sort-value").trim();
+    }
+    const primary = td.querySelector("strong, a");
+    const raw = (primary ? primary.textContent : td.textContent) || "";
+    return raw.replace(/\s+/g, " ").trim();
+  }
+
+  function parseComparable(raw) {
+    if (!raw || raw === "-" || raw === "n/a" || raw.toLowerCase() === "never" || raw.toLowerCase() === "nunca") {
+      return { kind: "empty", val: 0 };
+    }
+    // ISO-like date/time: YYYY-MM-DD or YYYY-MM-DD HH:MM
+    if (/^\d{4}-\d{2}-\d{2}/.test(raw)) {
+      const ts = Date.parse(raw.replace(" ", "T"));
+      if (!Number.isNaN(ts)) return { kind: "num", val: ts };
+    }
+    // Numeric values: "120", "~120 tok", "12.5%", "rev 4", "1,234"
+    const numMatch = raw.match(/^(?:rev\s+|~)?(-?\d[\d.,]*)\s*(?:tok|%|s|ms)?$/i);
+    if (numMatch) {
+      const normalized = numMatch[1].replace(/,/g, "");
+      const num = Number(normalized);
+      if (!Number.isNaN(num)) return { kind: "num", val: num };
+    }
+    return { kind: "text", val: raw.toLowerCase() };
+  }
+
+  function applyTableSort(table, tableIdx, colIdx, dir, persist) {
+    const tbody = table.querySelector("tbody");
+    const thead = table.querySelector("thead");
+    if (!tbody || !thead) return;
+    const rows = Array.from(tbody.querySelectorAll("tr"));
+    if (rows.length <= 1) {
+      // Skip empty placeholder rows with colspan.
+      if (rows.length === 1 && rows[0].querySelector("td[colspan]")) return;
+    }
+    rows.sort(function (a, b) {
+      const pa = parseComparable(extractCellValue(a.children[colIdx]));
+      const pb = parseComparable(extractCellValue(b.children[colIdx]));
+      if (pa.kind === "empty" && pb.kind === "empty") return 0;
+      if (pa.kind === "empty") return 1;
+      if (pb.kind === "empty") return -1;
+      let cmp = 0;
+      if (pa.kind === "num" && pb.kind === "num") {
+        cmp = pa.val - pb.val;
+      } else {
+        cmp = String(pa.val).localeCompare(String(pb.val), isPt ? "pt-BR" : "en", {
+          numeric: true,
+          sensitivity: "base",
+        });
+      }
+      return dir === "desc" ? -cmp : cmp;
+    });
+    rows.forEach(function (r) {
+      tbody.appendChild(r);
+    });
+    thead.querySelectorAll("th").forEach(function (th, idx) {
+      if (!th.classList.contains("th-sort")) return;
+      if (idx === colIdx) {
+        th.setAttribute("aria-sort", dir === "desc" ? "descending" : "ascending");
+      } else {
+        th.setAttribute("aria-sort", "none");
+      }
+    });
+    if (persist) {
+      try {
+        sessionStorage.setItem(sortKeyForTable(tableIdx), JSON.stringify({ col: colIdx, dir: dir }));
+      } catch (_err) {
+        // Ignore storage quota errors.
+      }
+    }
+  }
+
+  function initSortableTables() {
+    const tables = document.querySelectorAll("main.container table");
+    tables.forEach(function (table, tableIdx) {
+      const thead = table.querySelector("thead");
+      const tbody = table.querySelector("tbody");
+      if (!thead || !tbody) return;
+      const bodyRows = tbody.querySelectorAll("tr");
+      if (bodyRows.length === 1 && bodyRows[0].querySelector("td[colspan]")) return;
+
+      const ths = thead.querySelectorAll("th");
+      ths.forEach(function (th, colIdx) {
+        if (th.hasAttribute("data-nosort") || th.querySelector("input[type='checkbox']")) return;
+        const label = (th.textContent || "").trim();
+        if (!label) return;
+        th.classList.add("th-sort");
+        th.setAttribute("aria-sort", "none");
+        th.setAttribute("role", "button");
+        th.setAttribute("tabindex", "0");
+        th.title = isPt ? "Clique para ordenar (asc/desc)" : "Click to sort (asc/desc)";
+
+        function toggleSort() {
+          const cur = th.getAttribute("aria-sort");
+          const nextDir = cur === "ascending" ? "desc" : "asc";
+          applyTableSort(table, tableIdx, colIdx, nextDir, true);
+        }
+        th.addEventListener("click", toggleSort);
+        th.addEventListener("keydown", function (e) {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            toggleSort();
+          }
+        });
+      });
+
+      try {
+        const saved = sessionStorage.getItem(sortKeyForTable(tableIdx));
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (parsed && typeof parsed.col === "number" && (parsed.dir === "asc" || parsed.dir === "desc")) {
+            if (ths[parsed.col] && ths[parsed.col].classList.contains("th-sort")) {
+              applyTableSort(table, tableIdx, parsed.col, parsed.dir, false);
+            }
+          }
+        }
+      } catch (_err) {
+        // Ignore malformed sessionStorage state.
+      }
     });
   }
 
-  // Copy token button.
-  document.querySelectorAll("[data-copy-target]").forEach(function (btn) {
-    btn.addEventListener("click", function () {
-      const target = document.getElementById(btn.getAttribute("data-copy-target"));
-      if (target && navigator.clipboard) {
-        navigator.clipboard.writeText(target.textContent.trim()).then(function () {
-          btn.textContent = isPt ? "Copiado" : "Copied";
+  initSortableTables();
+
+  // In-place AJAX submit for inline toggles/delivery/group/plan actions so scroll position stays put.
+  const INLINE_ACTION_RE =
+    /^\/(?:artifact\/[^/]+\/[^/]+\/(?:delivery|toggle)|groups\/[^/]+\/(?:delivery|toggle|delete)|catalog\/bulk|advisor\/apply-unused|projects\/[^/]+\/delete|judge\/plans\/[^/]+\/(?:apply|dismiss|rollback))$/;
+
+  document.addEventListener("submit", async function (e) {
+    const form = e.target;
+    if (!(form instanceof HTMLFormElement)) return;
+    if ((form.getAttribute("method") || "get").toLowerCase() !== "post") return;
+    let actionPath = "";
+    try {
+      actionPath = new URL(form.action, window.location.href).pathname;
+    } catch (_err) {
+      return;
+    }
+    if (!INLINE_ACTION_RE.test(actionPath)) return;
+    if (e.defaultPrevented) return;
+
+    e.preventDefault();
+    const scrollX = window.scrollX;
+    const scrollY = window.scrollY;
+    const checkedIds = new Set();
+    document.querySelectorAll(".sm-row-check:checked").forEach(function (cb) {
+      checkedIds.add(cb.value);
+    });
+    const submitter = e.submitter || form.querySelector("button[type='submit']");
+    if (submitter) {
+      submitter.disabled = true;
+      submitter.classList.add("is-busy");
+    }
+
+    try {
+      const fd = new FormData(form);
+      const body = new URLSearchParams();
+      fd.forEach(function (val, key) {
+        if (typeof val === "string") body.append(key, val);
+      });
+      const resp = await fetch(form.action, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          "X-Requested-With": "fetch",
+        },
+        body: body.toString(),
+        credentials: "same-origin",
+      });
+      if (!resp.ok) {
+        throw new Error("HTTP " + resp.status);
+      }
+      const html = await resp.text();
+      const doc = new DOMParser().parseFromString(html, "text/html");
+      const newMain = doc.querySelector("main.container");
+      const curMain = document.querySelector("main.container");
+      if (!newMain || !curMain) {
+        throw new Error("missing main container");
+      }
+      curMain.innerHTML = newMain.innerHTML;
+
+      // Restore any checked bulk-selection checkboxes that still exist.
+      if (checkedIds.size > 0 && actionPath !== "/catalog/bulk") {
+        curMain.querySelectorAll(".sm-row-check").forEach(function (cb) {
+          if (checkedIds.has(cb.value)) cb.checked = true;
         });
       }
-    });
+
+      initSortableTables();
+      window.scrollTo({ left: scrollX, top: scrollY, behavior: "instant" });
+      requestAnimationFrame(function () {
+        window.scrollTo({ left: scrollX, top: scrollY, behavior: "instant" });
+      });
+      showToast(isPt ? "Atualizado" : "Updated", false);
+    } catch (_err) {
+      if (submitter) {
+        submitter.disabled = false;
+        submitter.classList.remove("is-busy");
+      }
+      form.submit();
+    }
   });
 
   // Practical code editor wiring.
