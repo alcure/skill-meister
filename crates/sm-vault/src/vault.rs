@@ -457,7 +457,7 @@ impl Vault {
         mut cfg: JudgeConfig,
         commit_msg: &str,
     ) -> Result<JudgeConfig, VaultError> {
-        sort_dedup(&mut cfg.fallback_models);
+        dedup_preserve_order(&mut cfg.fallback_models);
         sort_dedup(&mut cfg.pinned_global_groups);
         sort_dedup(&mut cfg.pinned_global_skills);
         cfg.updated_at = now_rfc3339();
@@ -1512,6 +1512,18 @@ fn sort_dedup(items: &mut Vec<String>) {
     items.dedup();
 }
 
+fn dedup_preserve_order(items: &mut Vec<String>) {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items.drain(..) {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    *items = out;
+}
+
 fn slugify_simple(raw: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
@@ -1924,10 +1936,24 @@ mod tests {
             )
             .unwrap();
         let jc = JudgeConfig {
+            fallback_models: vec![
+                "z-first".to_owned(),
+                " a-second ".to_owned(),
+                "z-first".to_owned(),
+                "m-third".to_owned(),
+            ],
             pinned_global_groups: vec!["global-pack".to_owned()],
             ..JudgeConfig::default()
         };
-        vault.save_judge_config(jc, "pin global").unwrap();
+        let saved_jc = vault.save_judge_config(jc, "pin global").unwrap();
+        assert_eq!(
+            saved_jc.fallback_models,
+            vec![
+                "z-first".to_owned(),
+                "a-second".to_owned(),
+                "m-third".to_owned()
+            ]
+        );
 
         let pinned = vault.pinned_global_skill_ids().unwrap();
         assert!(pinned.contains(BUILTIN_SKILL_NAME));
