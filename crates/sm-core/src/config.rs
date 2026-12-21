@@ -251,6 +251,12 @@ impl AppConfig {
             .unwrap_or_else(|| self.effective_data_dir().join("auth-token"))
     }
 
+    /// Resolves the owner-only API key file path for the optional HTTP Judge backend.
+    #[must_use]
+    pub fn judge_api_key_path(&self) -> PathBuf {
+        self.effective_data_dir().join("judge-api-key")
+    }
+
     /// Loads config from `path`, returning `Default` if the file does not yet exist.
     ///
     /// # Errors

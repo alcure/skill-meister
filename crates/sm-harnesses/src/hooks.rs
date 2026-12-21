@@ -181,6 +181,47 @@ pub fn record_hook_event_to_spool(
     Ok(events.len())
 }
 
+/// Formats on-demand skill suggestions for a harness `UserPromptSubmit` hook response.
+#[must_use]
+pub fn format_prompt_hook_output(
+    harness: HarnessId,
+    matches: &[(String, String)],
+) -> Option<String> {
+    if matches.is_empty() {
+        return None;
+    }
+    let items: Vec<String> = matches
+        .iter()
+        .map(|(id, desc)| {
+            let short: String = desc.chars().take(80).collect();
+            if short.is_empty() {
+                id.clone()
+            } else {
+                format!("{id} ({short})")
+            }
+        })
+        .collect();
+    let msg = format!(
+        "[Skill Meister] Relevant on-demand skills: {}. Load with `skill-meister read <id>` or MCP `skill_read`.",
+        items.join("; ")
+    );
+    let payload = match harness {
+        HarnessId::Cursor => json!({ "additional_context": msg }),
+        HarnessId::Claude
+        | HarnessId::Codex
+        | HarnessId::Antigravity
+        | HarnessId::Grok
+        | HarnessId::Mcode => json!({
+            "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": msg
+            }
+        }),
+        _ => json!({ "additionalContext": msg }),
+    };
+    serde_json::to_string(&payload).ok()
+}
+
 /// Installs non-destructive, format-preserving 0-token hooks across detected harnesses.
 ///
 /// Preserves existing `ai-memory`, `herdr`, and user hooks verbatim.
@@ -198,9 +239,18 @@ pub fn install_hooks(
     // 1. Claude Code (`~/.claude/settings.json`)
     if home.join(".claude").is_dir() {
         let p = home.join(".claude/settings.json");
-        let cmd = format!("{bin} hook --harness claude --event post-tool-use");
-        let status =
-            merge_claude_style_hooks(&p, &["PostToolUse"], &cmd, "Skill|Read|Bash", dry_run)?;
+        let post = format!("{bin} hook --harness claude --event post-tool-use");
+        let sess = format!("{bin} hook --harness claude --event session-start");
+        let prompt = format!("{bin} hook --harness claude --event prompt-submit");
+        let status = merge_claude_style_hooks(
+            &p,
+            &[
+                ("PostToolUse", &post, "Skill|Read|Bash"),
+                ("SessionStart", &sess, ""),
+                ("UserPromptSubmit", &prompt, ""),
+            ],
+            dry_run,
+        )?;
         results.push(HookInstallEntry {
             harness: HarnessId::Claude,
             target_path: p,
@@ -211,8 +261,18 @@ pub fn install_hooks(
     // 2. Codex (`~/.codex/hooks.json`)
     if home.join(".codex").is_dir() {
         let p = home.join(".codex/hooks.json");
-        let cmd = format!("{bin} hook --harness codex --event post-tool-use");
-        let status = merge_claude_style_hooks(&p, &["PostToolUse"], &cmd, "", dry_run)?;
+        let post = format!("{bin} hook --harness codex --event post-tool-use");
+        let sess = format!("{bin} hook --harness codex --event session-start");
+        let prompt = format!("{bin} hook --harness codex --event prompt-submit");
+        let status = merge_claude_style_hooks(
+            &p,
+            &[
+                ("PostToolUse", &post, ""),
+                ("SessionStart", &sess, ""),
+                ("UserPromptSubmit", &prompt, ""),
+            ],
+            dry_run,
+        )?;
         results.push(HookInstallEntry {
             harness: HarnessId::Codex,
             target_path: p,
@@ -223,8 +283,7 @@ pub fn install_hooks(
     // 3. Antigravity (`~/.gemini/config/hooks.json`, named group `"skill-meister"`)
     if home.join(".gemini/config").is_dir() {
         let p = home.join(".gemini/config/hooks.json");
-        let cmd = format!("{bin} hook --harness antigravity --event post-tool-use");
-        let status = merge_antigravity_hooks(&p, &cmd, dry_run)?;
+        let status = merge_antigravity_hooks(&p, &bin, dry_run)?;
         results.push(HookInstallEntry {
             harness: HarnessId::Antigravity,
             target_path: p,
@@ -235,8 +294,16 @@ pub fn install_hooks(
     // 4. Cursor (`~/.cursor/hooks.json`)
     if home.join(".cursor").is_dir() {
         let p = home.join(".cursor/hooks.json");
-        let cmd = format!("{bin} hook --harness cursor --event post-tool-use");
-        let status = merge_claude_style_hooks(&p, &["postToolUse"], &cmd, "", dry_run)?;
+        let post = format!("{bin} hook --harness cursor --event post-tool-use");
+        let prompt = format!("{bin} hook --harness cursor --event prompt-submit");
+        let status = merge_claude_style_hooks(
+            &p,
+            &[
+                ("postToolUse", &post, ""),
+                ("beforeSubmitPrompt", &prompt, ""),
+            ],
+            dry_run,
+        )?;
         results.push(HookInstallEntry {
             harness: HarnessId::Cursor,
             target_path: p,
@@ -247,13 +314,27 @@ pub fn install_hooks(
     // 5. Grok (standalone `~/.grok/hooks/skill-meister.json`)
     if home.join(".grok").is_dir() {
         let p = home.join(".grok/hooks/skill-meister.json");
-        let cmd = format!("{bin} hook --harness grok --event post-tool-use");
+        let post = format!("{bin} hook --harness grok --event post-tool-use");
+        let sess = format!("{bin} hook --harness grok --event session-start");
+        let prompt = format!("{bin} hook --harness grok --event prompt-submit");
         let content = serde_json::to_string_pretty(&json!({
             "hooks": {
                 "PostToolUse": [
                     {
                         "matcher": "",
-                        "hooks": [{ "type": "command", "command": cmd, "timeout": 5 }]
+                        "hooks": [{ "type": "command", "command": post, "timeout": 5 }]
+                    }
+                ],
+                "SessionStart": [
+                    {
+                        "matcher": "",
+                        "hooks": [{ "type": "command", "command": sess, "timeout": 5 }]
+                    }
+                ],
+                "UserPromptSubmit": [
+                    {
+                        "matcher": "",
+                        "hooks": [{ "type": "command", "command": prompt, "timeout": 5 }]
                     }
                 ]
             }
@@ -269,8 +350,18 @@ pub fn install_hooks(
     // 6. MiniMax Code (`~/.minimax/hooks.json`)
     if home.join(".minimax").is_dir() {
         let p = home.join(".minimax/hooks.json");
-        let cmd = format!("{bin} hook --harness mcode --event post-tool-use");
-        let status = merge_claude_style_hooks(&p, &["PostToolUse"], &cmd, "", dry_run)?;
+        let post = format!("{bin} hook --harness mcode --event post-tool-use");
+        let sess = format!("{bin} hook --harness mcode --event session-start");
+        let prompt = format!("{bin} hook --harness mcode --event prompt-submit");
+        let status = merge_claude_style_hooks(
+            &p,
+            &[
+                ("PostToolUse", &post, ""),
+                ("SessionStart", &sess, ""),
+                ("UserPromptSubmit", &prompt, ""),
+            ],
+            dry_run,
+        )?;
         results.push(HookInstallEntry {
             harness: HarnessId::Mcode,
             target_path: p,
@@ -334,9 +425,7 @@ fn push_unique(list: &mut Vec<String>, raw: &str) {
 
 fn merge_claude_style_hooks(
     path: &Path,
-    events: &[&str],
-    cmd: &str,
-    matcher: &str,
+    entries: &[(&str, &str, &str)],
     dry_run: bool,
 ) -> Result<String, HarnessError> {
     let mut doc: Value = if path.is_file() {
@@ -355,15 +444,13 @@ fn merge_claude_style_hooks(
     };
 
     let mut changed = false;
-    for ev in events {
+    for (ev, cmd, matcher) in entries {
         let arr = hooks
             .entry((*ev).to_owned())
             .or_insert_with(|| json!([]))
             .as_array_mut();
         let Some(arr) = arr else { continue };
-        let already = arr
-            .iter()
-            .any(|entry| entry.to_string().contains("skill-meister hook"));
+        let already = arr.iter().any(|entry| entry.to_string().contains(cmd));
         if !already {
             arr.push(json!({
                 "matcher": matcher,
@@ -386,7 +473,7 @@ fn merge_claude_style_hooks(
     Ok("installed".to_owned())
 }
 
-fn merge_antigravity_hooks(path: &Path, cmd: &str, dry_run: bool) -> Result<String, HarnessError> {
+fn merge_antigravity_hooks(path: &Path, bin: &str, dry_run: bool) -> Result<String, HarnessError> {
     let mut doc: Value = if path.is_file() {
         let raw = fs::read_to_string(path)
             .map_err(|e| HarnessError::io(path.display().to_string(), e))?;
@@ -397,31 +484,36 @@ fn merge_antigravity_hooks(path: &Path, cmd: &str, dry_run: bool) -> Result<Stri
     let Some(obj) = doc.as_object_mut() else {
         return Ok("skipped".to_owned());
     };
-    if obj
-        .get("skill-meister")
-        .is_some_and(|v| v.to_string().contains(cmd))
-    {
+    let post = format!("{bin} hook --harness antigravity --event post-tool-use");
+    let sess = format!("{bin} hook --harness antigravity --event session-start");
+    let prompt = format!("{bin} hook --harness antigravity --event prompt-submit");
+    let desired = json!({
+        "PostToolUse": [
+            {
+                "matcher": "",
+                "hooks": [{ "type": "command", "command": post }]
+            }
+        ],
+        "SessionStart": [
+            {
+                "matcher": "",
+                "hooks": [{ "type": "command", "command": sess }]
+            }
+        ],
+        "UserPromptSubmit": [
+            {
+                "matcher": "",
+                "hooks": [{ "type": "command", "command": prompt }]
+            }
+        ]
+    });
+    if obj.get("skill-meister") == Some(&desired) {
         return Ok("already_current".to_owned());
     }
     if dry_run {
         return Ok("would_install".to_owned());
     }
-    obj.insert(
-        "skill-meister".to_owned(),
-        json!({
-            "PostToolUse": [
-                {
-                    "matcher": "",
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": cmd
-                        }
-                    ]
-                }
-            ]
-        }),
-    );
+    obj.insert("skill-meister".to_owned(), desired);
     write_json_atomic(path, &doc)?;
     Ok("installed".to_owned())
 }
@@ -505,6 +597,17 @@ function emit(payload: Record<string, unknown>) {{
 }}
 
 export default function skillMeisterObserver(pi: any) {{
+  // Best-effort project profile materialization on session start.
+  try {{
+    const sess = spawn(BIN, ["hook", "--harness", "{harness}", "--event", "session-start"], {{
+      stdio: ["pipe", "ignore", "ignore"],
+      detached: true,
+    }});
+    sess.stdin?.end(JSON.stringify({{ cwd: process.cwd() }}));
+    sess.unref();
+  }} catch {{
+    // Never interrupt the harness.
+  }}
   const seen = new Set<string>();
   const inspectTool = (ev: any) => {{
     const args = ev?.input ?? ev?.args ?? ev?.tool_input ?? {{}};
@@ -553,13 +656,25 @@ function emit(skill: string, callID?: string) {{
   }}
 }}
 
-export const skillMeisterPlugin = async () => ({{
-  "tool.execute.after": async (input: any) => {{
-    const raw = String(input?.args?.filePath ?? input?.args?.path ?? input?.args?.command ?? "");
-    const m = SKILL_RE.exec(raw);
-    if (m) emit(m[1], input?.callID);
-  }},
-}});
+export const skillMeisterPlugin = async () => {{
+  try {{
+    const sess = spawn(BIN, ["hook", "--harness", "opencode", "--event", "session-start"], {{
+      stdio: ["pipe", "ignore", "ignore"],
+      detached: true,
+    }});
+    sess.stdin?.end(JSON.stringify({{ cwd: process.cwd() }}));
+    sess.unref();
+  }} catch {{
+    // Never interrupt OpenCode.
+  }}
+  return {{
+    "tool.execute.after": async (input: any) => {{
+      const raw = String(input?.args?.filePath ?? input?.args?.path ?? input?.args?.command ?? "");
+      const m = SKILL_RE.exec(raw);
+      if (m) emit(m[1], input?.callID);
+    }},
+  }};
+}};
 "#
     )
 }
@@ -632,9 +747,28 @@ mod tests {
         assert_eq!(res.len(), 2);
         let claude = fs::read_to_string(home.join(".claude/settings.json")).unwrap();
         assert!(claude.contains("ai-memory hook"));
-        assert!(claude.contains("skill-meister hook"));
+        assert!(claude.contains("event post-tool-use"));
+        assert!(claude.contains("event session-start"));
+        assert!(claude.contains("event prompt-submit"));
         let agy = fs::read_to_string(home.join(".gemini/config/hooks.json")).unwrap();
         assert!(agy.contains("ai-memory"));
         assert!(agy.contains("\"skill-meister\""));
+        assert!(agy.contains("UserPromptSubmit"));
+        assert!(agy.contains("SessionStart"));
+
+        let out_claude = format_prompt_hook_output(
+            HarnessId::Claude,
+            &[("demo-skill".to_owned(), "short desc".to_owned())],
+        )
+        .unwrap();
+        assert!(out_claude.contains("hookSpecificOutput"));
+        assert!(out_claude.contains("demo-skill"));
+        let out_cursor = format_prompt_hook_output(
+            HarnessId::Cursor,
+            &[("demo-skill".to_owned(), "short desc".to_owned())],
+        )
+        .unwrap();
+        assert!(out_cursor.contains("additional_context"));
+        assert!(format_prompt_hook_output(HarnessId::Claude, &[]).is_none());
     }
 }

@@ -6,6 +6,7 @@ members = [
     "crates/sm-store",
     "crates/sm-harnesses",
     "crates/sm-sync",
+    "crates/sm-judge",
     "crates/sm-mcp",
     "crates/sm-web",
     "crates/sm-tui",
@@ -24,6 +25,7 @@ sm-vault = { path = "crates/sm-vault", version = "0.1.0" }
 sm-store = { path = "crates/sm-store", version = "0.1.0" }
 sm-harnesses = { path = "crates/sm-harnesses", version = "0.1.0" }
 sm-sync = { path = "crates/sm-sync", version = "0.1.0" }
+sm-judge = { path = "crates/sm-judge", version = "0.1.0" }
 sm-mcp = { path = "crates/sm-mcp", version = "0.1.0" }
 sm-web = { path = "crates/sm-web", version = "0.1.0" }
 sm-tui = { path = "crates/sm-tui", version = "0.1.0" }

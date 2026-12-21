@@ -12,12 +12,18 @@ use clap_complete::Shell;
 use sm_core::config::{AppConfig, default_config_path};
 use sm_core::i18n::{I18n, Lang};
 use sm_core::model::{
-    ArtifactKind, ExperimentRecord, ExperimentVerdict, HarnessId, Origin, OutcomeRecord,
-    OutcomeResult, SkillDelivery, Visibility, now_rfc3339, short_sha256,
+    ArtifactKind, DiscoveredModels, ExperimentRecord, ExperimentVerdict, HarnessId, JudgeBackend,
+    Origin, OutcomeRecord, OutcomeResult, ProjectProfile, PromptJudgeMode, SkillDelivery,
+    Visibility, hash_project_path, now_rfc3339, short_sha256,
 };
 use sm_harnesses::{
-    apply_plan, backfill_transcripts, build_apply_plan, detect_installed_harnesses,
+    apply_plan, apply_project_profile, backfill_transcripts, build_apply_plan,
+    clean_project_profile, detect_installed_harnesses, format_prompt_hook_output,
     import_legacy_telemetria, install_hooks, record_hook_event_to_spool, scan_drift,
+};
+use sm_judge::{
+    apply_judge_plan, discover_acp_models, evaluate_prompt, fetch_http_models, has_api_key,
+    run_curate_judge, run_project_auto_judge, save_api_key,
 };
 use sm_mcp::{McpServer, install_mcp_config};
 use sm_store::{ArtifactFilter, Store};
@@ -178,6 +184,22 @@ enum Cmd {
         #[command(subcommand)]
         action: GroupCmd,
     },
+    /// Manage per-project skill profiles and local workspace materialization.
+    Project {
+        #[command(subcommand)]
+        action: ProjectCmd,
+    },
+    /// Run the hybrid ACP/HTTP Curator to generate a reviewable catalog optimization plan.
+    Curate {
+        /// Immediately apply all proposed actions (still protecting pinned global skills).
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Configure the hybrid Judge, discover models, and review or apply Judge plans.
+    Judge {
+        #[command(subcommand)]
+        action: JudgeCmd,
+    },
     /// Check GitHub/Git upstream commits for all imported external skills.
     CheckUpdates,
     /// Display usage stats, cold skills, and per-harness token budgets.
@@ -329,6 +351,116 @@ enum GroupCmd {
 }
 
 #[derive(Debug, Subcommand)]
+enum ProjectCmd {
+    /// List all configured project profiles.
+    List,
+    /// Create or update a project profile.
+    Create {
+        /// Slug ID.
+        id: String,
+        /// Display name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Short description.
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Comma-separated wildcard path patterns (e.g., `**/my-app`).
+        #[arg(long, default_value = "")]
+        patterns: String,
+        /// Optional workspace path to hash and bind to this profile.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Comma-separated group IDs enabled inside this project.
+        #[arg(long, default_value = "")]
+        groups: String,
+        /// Comma-separated extra skill IDs enabled inside this project.
+        #[arg(long, default_value = "")]
+        enable: String,
+        /// Comma-separated skill IDs excluded from this project.
+        #[arg(long, default_value = "")]
+        disable: String,
+        /// Block external LLM prompt escalation for this workspace.
+        #[arg(long)]
+        sensitive: bool,
+    },
+    /// Materialize the matching project profile into a workspace directory.
+    Apply {
+        /// Workspace path (defaults to current directory).
+        path: Option<PathBuf>,
+        /// Explicit profile ID override.
+        #[arg(long)]
+        profile: Option<String>,
+    },
+    /// Detect project stack from structural filenames only and propose a profile.
+    Auto {
+        /// Workspace path (defaults to current directory).
+        path: Option<PathBuf>,
+        /// Apply the detected profile and materialize links immediately.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Remove Vault-managed project-local skill links and `.git/info/exclude` block.
+    Clean {
+        /// Workspace path (defaults to current directory).
+        path: Option<PathBuf>,
+    },
+    /// Soft-delete a project profile so the deletion syncs across machines.
+    Delete { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum JudgeCmd {
+    /// Show the current Judge configuration and API key status.
+    Config,
+    /// Update Judge configuration in the Vault manifest.
+    Set {
+        #[arg(long)]
+        backend: Option<JudgeBackend>,
+        #[arg(long)]
+        acp_harness: Option<String>,
+        #[arg(long)]
+        acp_args: Option<String>,
+        #[arg(long)]
+        http_base_url: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        fallback_models: Option<String>,
+        #[arg(long)]
+        prompt_mode: Option<PromptJudgeMode>,
+        #[arg(long)]
+        max_prompt_suggestions: Option<usize>,
+        #[arg(long)]
+        hybrid_timeout_ms: Option<u64>,
+        #[arg(long)]
+        auto_detect_projects: Option<bool>,
+        #[arg(long)]
+        allow_description_edits: Option<bool>,
+        #[arg(long)]
+        pin_groups: Option<String>,
+        #[arg(long)]
+        pin_skills: Option<String>,
+    },
+    /// Save the HTTP Judge API key into an owner-only 0600 file.
+    SetKey {
+        /// Read the API key from stdin.
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Discover available models from the configured ACP harness or HTTP endpoint.
+    Models,
+    /// List recent reviewable Judge plans.
+    Plans,
+    /// Apply selected actions (or all default-selected actions) from a Judge plan.
+    Apply {
+        plan_id: String,
+        /// Comma-separated zero-based action indices to apply.
+        #[arg(long)]
+        actions: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum ConflictCmd {
     /// List open conflicts.
     List,
@@ -392,7 +524,7 @@ async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
 
-    // Hot-path hook runs silently without tracing overhead or network I/O.
+    // Hot-path hook runs silently without tracing overhead or network I/O on post-tool-use.
     if let Cmd::Hook { harness, event } = cli.cmd {
         let cfg_path = cli.config.unwrap_or_else(default_config_path);
         let cfg = AppConfig::load(&cfg_path).unwrap_or_default();
@@ -406,6 +538,49 @@ async fn main() -> Result<()> {
             &cfg.machine_id,
             &cfg.machine_name,
         );
+        if event == "session-start" {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                && let Some(cwd_s) = val
+                    .get("cwd")
+                    .or_else(|| val.get("workspace"))
+                    .and_then(|v| v.as_str())
+                && !cwd_s.is_empty()
+                && let Ok(vault) = Vault::open_or_init(cfg.effective_vault_dir())
+                && let Ok(Some(profile)) = vault.match_project(std::path::Path::new(cwd_s))
+            {
+                let _ = apply_project_profile(&vault, std::path::Path::new(cwd_s), &profile);
+            }
+        } else if event == "prompt-submit"
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(prompt_text) = val
+                .get("prompt")
+                .or_else(|| val.get("message"))
+                .and_then(|v| v.as_str())
+            && !prompt_text.trim().is_empty()
+        {
+            let cwd_opt = val
+                .get("cwd")
+                .or_else(|| val.get("workspace"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(std::path::Path::new);
+            if let (Ok(vault), Ok(store)) = (
+                Vault::open_or_init(cfg.effective_vault_dir()),
+                Store::open(&cfg.db_path()),
+            ) {
+                let res = evaluate_prompt(
+                    &vault,
+                    &store,
+                    cwd_opt,
+                    prompt_text,
+                    &cfg.judge_api_key_path(),
+                )
+                .await;
+                if let Some(out) = format_prompt_hook_output(harness, &res.suggestions) {
+                    println!("{out}");
+                }
+            }
+        }
         return Ok(());
     }
 
@@ -477,6 +652,7 @@ async fn main() -> Result<()> {
                 machine_name: cfg.machine_name.clone(),
                 machine_id: cfg.machine_id.clone(),
                 home_dir: home,
+                data_dir: cfg.effective_data_dir(),
                 cold_days: cfg.privacy.cold_days,
                 enable_mcp: mcp_on,
                 default_lang: lang,
@@ -495,8 +671,10 @@ async fn main() -> Result<()> {
             store.rebuild_from_vault(&vault)?;
             let drain_dur = Duration::from_secs(cfg.sync.drain_interval_secs.max(5));
             let sync_dur = Duration::from_secs(cfg.sync.sync_interval_secs.max(15));
+            let judge_dur = Duration::from_secs(10);
             let mut drain_tick = tokio::time::interval(drain_dur);
             let mut sync_tick = tokio::time::interval(sync_dur);
+            let mut judge_tick = tokio::time::interval(judge_dur);
             info!(
                 "Skill Meister daemon started (machine={})",
                 cfg.machine_name
@@ -519,6 +697,11 @@ async fn main() -> Result<()> {
                                 Ok(_) => {}
                                 Err(e) => tracing::warn!("sync failed: {e}"),
                             }
+                        }
+                    }
+                    _ = judge_tick.tick() => {
+                        if let Ok(Some(client)) = SyncClient::from_config(&cfg) {
+                            run_next_daemon_judge_job(&vault, &store, &client, &cfg, &home).await;
                         }
                     }
                     _ = tokio::signal::ctrl_c() => {
@@ -763,7 +946,8 @@ async fn main() -> Result<()> {
         } => {
             let vault = Vault::open_or_init(cfg.effective_vault_dir())?;
             let store = Store::open(&cfg.db_path())?;
-            let recs = store.recommendations(cold_days)?;
+            let pinned = vault.pinned_global_skill_ids()?;
+            let recs = store.recommendations_excluding(cold_days, &pinned)?;
             if apply_on_demand {
                 let mut moved = 0usize;
                 for r in &recs {
@@ -858,6 +1042,237 @@ async fn main() -> Result<()> {
                     let saved =
                         vault.upsert_group(g, &format!("remove member from group {group}"))?;
                     println!("{}", serde_json::to_string_pretty(&saved)?);
+                }
+            }
+        }
+        Cmd::Project { action } => {
+            let vault = Vault::open_or_init(cfg.effective_vault_dir())?;
+            let store = Store::open(&cfg.db_path())?;
+            match action {
+                ProjectCmd::List => {
+                    println!("{}", serde_json::to_string_pretty(&vault.list_projects()?)?);
+                }
+                ProjectCmd::Create {
+                    id,
+                    name,
+                    description,
+                    patterns,
+                    path,
+                    groups,
+                    enable,
+                    disable,
+                    sensitive,
+                } => {
+                    let project_hashes = path
+                        .as_ref()
+                        .map(|p| vec![hash_project_path(&p.to_string_lossy())])
+                        .unwrap_or_default();
+                    let proj = ProjectProfile {
+                        id: id.clone(),
+                        name: name.unwrap_or_else(|| id.clone()),
+                        description,
+                        path_patterns: split_csv(&patterns),
+                        project_hashes,
+                        groups: split_csv(&groups),
+                        enable_skills: split_csv(&enable),
+                        disable_skills: split_csv(&disable),
+                        sensitive,
+                        enabled: true,
+                        deleted: false,
+                        updated_at: now_rfc3339(),
+                    };
+                    let saved = vault.upsert_project(proj, &format!("upsert project {id}"))?;
+                    println!("{}", serde_json::to_string_pretty(&saved)?);
+                }
+                ProjectCmd::Apply { path, profile } => {
+                    let dir = path.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                    let matched = if let Some(pid) = profile {
+                        vault
+                            .list_projects()?
+                            .into_iter()
+                            .find(|p| p.id == pid)
+                            .with_context(|| format!("project profile not found: {pid}"))?
+                    } else {
+                        vault.match_project(&dir)?.with_context(|| {
+                            format!("no project profile matched {}", dir.display())
+                        })?
+                    };
+                    let rep = apply_project_profile(&vault, &dir, &matched)?;
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                }
+                ProjectCmd::Auto { path, apply } => {
+                    let dir = path.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                    let mut plan =
+                        run_project_auto_judge(&vault, &store, &dir, &cfg.judge_api_key_path())
+                            .await?;
+                    if apply {
+                        plan = apply_judge_plan(&vault, &store, &plan.id, None, &cfg.machine_name)?;
+                        if let Some(profile) = vault.match_project(&dir)? {
+                            let _ = apply_project_profile(&vault, &dir, &profile)?;
+                        }
+                    }
+                    println!("{}", serde_json::to_string_pretty(&plan)?);
+                }
+                ProjectCmd::Clean { path } => {
+                    let dir = path.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                    let removed = clean_project_profile(&vault, &dir)?;
+                    println!("Removed {removed} managed project skill link(s).");
+                }
+                ProjectCmd::Delete { id } => {
+                    vault.delete_project(&id, &format!("delete project {id}"))?;
+                    println!("Deleted project profile {id}.");
+                }
+            }
+        }
+        Cmd::Curate { apply } => {
+            let vault = Vault::open_or_init(cfg.effective_vault_dir())?;
+            let store = Store::open(&cfg.db_path())?;
+            let mut plan = run_curate_judge(&vault, &store, &cfg.judge_api_key_path()).await?;
+            if apply {
+                plan = apply_judge_plan(&vault, &store, &plan.id, None, &cfg.machine_name)?;
+            }
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+        }
+        Cmd::Judge { action } => {
+            let vault = Vault::open_or_init(cfg.effective_vault_dir())?;
+            let store = Store::open(&cfg.db_path())?;
+            match action {
+                JudgeCmd::Config => {
+                    let jc = vault.get_judge_config()?;
+                    let key_status = if has_api_key(&cfg.judge_api_key_path()) {
+                        "configured"
+                    } else {
+                        "not_set"
+                    };
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "config": jc,
+                            "api_key": key_status,
+                        }))?
+                    );
+                }
+                JudgeCmd::Set {
+                    backend,
+                    acp_harness,
+                    acp_args,
+                    http_base_url,
+                    model,
+                    fallback_models,
+                    prompt_mode,
+                    max_prompt_suggestions,
+                    hybrid_timeout_ms,
+                    auto_detect_projects,
+                    allow_description_edits,
+                    pin_groups,
+                    pin_skills,
+                } => {
+                    let mut jc = vault.get_judge_config()?;
+                    if let Some(b) = backend {
+                        jc.backend = b;
+                    }
+                    if let Some(h) = acp_harness {
+                        jc.acp_harness = h;
+                    }
+                    if let Some(a) = acp_args {
+                        jc.acp_args = split_csv(&a);
+                    }
+                    if let Some(u) = http_base_url {
+                        jc.http_base_url = u;
+                    }
+                    if let Some(m) = model {
+                        jc.model = m;
+                    }
+                    if let Some(fb) = fallback_models {
+                        jc.fallback_models = split_csv(&fb);
+                    }
+                    if let Some(pm) = prompt_mode {
+                        jc.prompt_mode = pm;
+                    }
+                    if let Some(n) = max_prompt_suggestions {
+                        jc.max_prompt_suggestions = n.clamp(1, 8);
+                    }
+                    if let Some(ms) = hybrid_timeout_ms {
+                        jc.hybrid_timeout_ms = ms.clamp(500, 10_000);
+                    }
+                    if let Some(ad) = auto_detect_projects {
+                        jc.auto_detect_projects = ad;
+                    }
+                    if let Some(ed) = allow_description_edits {
+                        jc.allow_description_edits = ed;
+                    }
+                    if let Some(pg) = pin_groups {
+                        jc.pinned_global_groups = split_csv(&pg);
+                    }
+                    if let Some(ps) = pin_skills {
+                        jc.pinned_global_skills = split_csv(&ps);
+                    }
+                    let saved = vault.save_judge_config(jc, "update judge config")?;
+                    println!("{}", serde_json::to_string_pretty(&saved)?);
+                }
+                JudgeCmd::SetKey { stdin } => {
+                    let key = if stdin {
+                        let mut buf = String::new();
+                        io::stdin().read_to_string(&mut buf)?;
+                        buf
+                    } else {
+                        eprint!("API key: ");
+                        io::stderr().flush()?;
+                        let mut buf = String::new();
+                        io::stdin().read_line(&mut buf)?;
+                        buf
+                    };
+                    save_api_key(&cfg.judge_api_key_path(), &key)?;
+                    println!(
+                        "Saved API key to {} (0600).",
+                        cfg.judge_api_key_path().display()
+                    );
+                }
+                JudgeCmd::Models => {
+                    let jc = vault.get_judge_config()?;
+                    let (harness, models) = match jc.backend {
+                        JudgeBackend::Acp => (
+                            jc.acp_harness.clone(),
+                            discover_acp_models(&jc, Duration::from_secs(30)).await?,
+                        ),
+                        JudgeBackend::Http => (
+                            "http".to_owned(),
+                            fetch_http_models(&jc, &cfg.judge_api_key_path()).await?,
+                        ),
+                        JudgeBackend::Disabled => anyhow::bail!("judge backend is disabled"),
+                    };
+                    let entry = DiscoveredModels {
+                        harness,
+                        machine_name: cfg.machine_name.clone(),
+                        models,
+                        updated_at: now_rfc3339(),
+                    };
+                    store.save_discovered_models(&entry)?;
+                    if let Ok(Some(client)) = SyncClient::from_config(&cfg) {
+                        let _ = client.report_discovered_models(&entry).await;
+                    }
+                    println!("{}", serde_json::to_string_pretty(&entry)?);
+                }
+                JudgeCmd::Plans => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&store.list_judge_plans(20)?)?
+                    );
+                }
+                JudgeCmd::Apply { plan_id, actions } => {
+                    let selected = actions.map(|raw| {
+                        raw.split(',')
+                            .filter_map(|s| s.trim().parse::<usize>().ok())
+                            .collect::<Vec<_>>()
+                    });
+                    let updated = apply_judge_plan(
+                        &vault,
+                        &store,
+                        &plan_id,
+                        selected.as_deref(),
+                        &cfg.machine_name,
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&updated)?);
                 }
             }
         }
@@ -1213,7 +1628,8 @@ async fn build_status_payload(
     let store = Store::open(&cfg.db_path())?;
     let stats = store.dashboard_stats(30)?;
     let top_skills = store.usage_summary()?;
-    let recs = store.recommendations(30)?;
+    let pinned = vault.pinned_global_skill_ids().unwrap_or_default();
+    let recs = store.recommendations_excluding(30, &pinned)?;
     let groups: Vec<serde_json::Value> = vault
         .list_groups()?
         .into_iter()
@@ -1257,6 +1673,93 @@ fn resolve_open_url(cfg: &AppConfig, raw_path: &str, force_local: bool) -> Resul
             .unwrap_or_else(|| format!("http://{}", cfg.server.bind))
     };
     Ok(format!("{base}{path}"))
+}
+
+fn split_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+async fn run_next_daemon_judge_job(
+    vault: &Vault,
+    store: &Store,
+    client: &SyncClient,
+    cfg: &AppConfig,
+    home: &std::path::Path,
+) {
+    let Ok(Some(job)) = client.claim_judge_job(&cfg.machine_name).await else {
+        return;
+    };
+    let jc = vault.get_judge_config().unwrap_or_default();
+    if jc.backend == JudgeBackend::Disabled {
+        let _ = client
+            .fail_judge_job(&job.id, "judge backend disabled")
+            .await;
+        return;
+    }
+    match job.job_type.as_str() {
+        "curate" => {
+            let _ = sync_vault_with_server(vault, store, client, cfg, home).await;
+            match run_curate_judge(vault, store, &cfg.judge_api_key_path()).await {
+                Ok(plan) => {
+                    let _ = client.complete_judge_job(&job.id, Some(&plan)).await;
+                }
+                Err(e) => {
+                    let _ = client.fail_judge_job(&job.id, &e.to_string()).await;
+                }
+            }
+        }
+        "discover_models" => {
+            let _ = sync_vault_with_server(vault, store, client, cfg, home).await;
+            let jc = vault.get_judge_config().unwrap_or_default();
+            match discover_acp_models(&jc, Duration::from_secs(30)).await {
+                Ok(models) => {
+                    let entry = DiscoveredModels {
+                        harness: jc.acp_harness,
+                        machine_name: cfg.machine_name.clone(),
+                        models,
+                        updated_at: now_rfc3339(),
+                    };
+                    let _ = store.save_discovered_models(&entry);
+                    let _ = client.report_discovered_models(&entry).await;
+                    let _ = client.complete_judge_job(&job.id, None).await;
+                }
+                Err(e) => {
+                    let _ = client.fail_judge_job(&job.id, &e.to_string()).await;
+                }
+            }
+        }
+        "project_auto" => {
+            let path_opt = serde_json::from_str::<serde_json::Value>(&job.payload_json)
+                .ok()
+                .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(PathBuf::from));
+            match path_opt {
+                Some(p) if p.is_dir() => {
+                    match run_project_auto_judge(vault, store, &p, &cfg.judge_api_key_path()).await
+                    {
+                        Ok(plan) => {
+                            let _ = client.complete_judge_job(&job.id, Some(&plan)).await;
+                        }
+                        Err(e) => {
+                            let _ = client.fail_judge_job(&job.id, &e.to_string()).await;
+                        }
+                    }
+                }
+                _ => {
+                    let _ = client
+                        .fail_judge_job(&job.id, "project path not found on this machine")
+                        .await;
+                }
+            }
+        }
+        other => {
+            let _ = client
+                .fail_judge_job(&job.id, &format!("unsupported job type: {other}"))
+                .await;
+        }
+    }
 }
 
 fn launch_url(url: &str, webapp: bool) -> Result<()> {

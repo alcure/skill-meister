@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 use sm_core::model::{
-    ArtifactKind, ArtifactMeta, ConflictKind, ConflictRecord, ExperimentRecord, OutcomeRecord,
-    SkillGroup, Tombstone, UsageEvent, now_rfc3339,
+    ArtifactKind, ArtifactMeta, ConflictKind, ConflictRecord, ExperimentRecord, JudgeConfig,
+    OutcomeRecord, ProjectProfile, SkillGroup, Tombstone, UsageEvent, now_rfc3339,
 };
 use sm_store::Store;
 use sm_vault::Vault;
@@ -56,6 +56,12 @@ pub struct SyncManifest {
     /// User-defined skill groups synced across machines.
     #[serde(default)]
     pub groups: Vec<SkillGroup>,
+    /// Per-project profiles synced across machines (including soft-delete tombstones).
+    #[serde(default)]
+    pub projects: Vec<ProjectProfile>,
+    /// Vault-synced Judge/Curator configuration when explicitly set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge: Option<JudgeConfig>,
 }
 
 /// Full serialized artifact bundle sent during sync push/pull.
@@ -84,6 +90,12 @@ pub struct PushRequest {
     /// Skill groups to merge (latest `updated_at` wins).
     #[serde(default)]
     pub groups: Vec<SkillGroup>,
+    /// Project profiles to merge (latest `updated_at` wins).
+    #[serde(default)]
+    pub projects: Vec<ProjectProfile>,
+    /// Judge configuration to merge (latest `updated_at` wins).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge: Option<JudgeConfig>,
 }
 
 /// Response returned by `/api/v1/sync/push`.
@@ -114,6 +126,12 @@ pub struct PullResponse {
     /// Current server skill groups.
     #[serde(default)]
     pub groups: Vec<SkillGroup>,
+    /// Current server project profiles.
+    #[serde(default)]
+    pub projects: Vec<ProjectProfile>,
+    /// Current server Judge configuration when explicitly set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge: Option<JudgeConfig>,
 }
 
 /// Batch of usage events sent to `/api/v1/events/batch`.
@@ -179,6 +197,8 @@ pub fn build_manifest(vault: &Vault) -> Result<SyncManifest, SyncError> {
         tombstones: manifest.tombstones,
         legal_gate_components: manifest.legal_gate_components,
         groups: manifest.groups,
+        projects: manifest.projects,
+        judge: (!manifest.judge.updated_at.is_empty()).then_some(manifest.judge),
     })
 }
 
@@ -285,6 +305,32 @@ pub fn apply_server_push(
                 vault.save_manifest(&manifest)?;
             }
             _ => {}
+        }
+    }
+
+    for p in &req.projects {
+        let mut manifest = vault.load_manifest()?;
+        match manifest.projects.iter_mut().find(|cur| cur.id == p.id) {
+            Some(existing) if p.updated_at > existing.updated_at => {
+                *existing = p.clone();
+                vault.save_manifest(&manifest)?;
+            }
+            None => {
+                manifest.projects.push(p.clone());
+                manifest.projects.sort_by(|a, b| a.id.cmp(&b.id));
+                vault.save_manifest(&manifest)?;
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(ref incoming_judge) = req.judge
+        && !incoming_judge.updated_at.is_empty()
+    {
+        let mut manifest = vault.load_manifest()?;
+        if incoming_judge.updated_at > manifest.judge.updated_at {
+            manifest.judge = incoming_judge.clone();
+            vault.save_manifest(&manifest)?;
         }
     }
 
@@ -489,5 +535,64 @@ mod tests {
         let row = rows.iter().find(|r| r.meta.id == "meta-sync").unwrap();
         assert_eq!(row.meta.delivery, SkillDelivery::OnDemand);
         assert_eq!(row.meta.revision, 2);
+    }
+
+    #[test]
+    fn sync_merges_projects_and_judge_config_latest_wins() {
+        let dir = TempDir::new().unwrap();
+        let srv_vault = Vault::open_or_init(dir.path().join("srv")).unwrap();
+        let srv_store = Store::open_in_memory().unwrap();
+
+        let p_old = ProjectProfile {
+            id: "app".to_owned(),
+            name: "App Old".to_owned(),
+            description: String::new(),
+            path_patterns: vec!["**/app".to_owned()],
+            project_hashes: Vec::new(),
+            groups: Vec::new(),
+            enable_skills: Vec::new(),
+            disable_skills: Vec::new(),
+            sensitive: false,
+            enabled: true,
+            deleted: false,
+            updated_at: "2026-01-01T00:00:00Z".to_owned(),
+        };
+        let p_new = ProjectProfile {
+            name: "App New".to_owned(),
+            sensitive: true,
+            updated_at: "2026-02-01T00:00:00Z".to_owned(),
+            ..p_old.clone()
+        };
+        let j_new = JudgeConfig {
+            model: "demo-model".to_owned(),
+            updated_at: "2026-02-01T00:00:00Z".to_owned(),
+            ..JudgeConfig::default()
+        };
+
+        apply_server_push(
+            &srv_vault,
+            &srv_store,
+            &PushRequest {
+                projects: vec![p_old],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        apply_server_push(
+            &srv_vault,
+            &srv_store,
+            &PushRequest {
+                projects: vec![p_new],
+                judge: Some(j_new),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let projects = srv_vault.list_projects().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].name, "App New");
+        assert!(projects[0].sensitive);
+        assert_eq!(srv_vault.get_judge_config().unwrap().model, "demo-model");
     }
 }

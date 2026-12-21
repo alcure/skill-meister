@@ -1,6 +1,6 @@
 //! Thread-safe SQLite store serving as the derived index and telemetry database.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -12,9 +12,10 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use sm_core::model::{
-    ArtifactKind, ArtifactMeta, ConflictKind, ConflictRecord, ExperimentRecord, ExperimentVerdict,
-    HarnessId, MachineInfo, Origin, OsTarget, OutcomeRecord, OutcomeResult, RecommendationAction,
-    SkillDelivery, SkillRecommendation, Tombstone, UsageEvent, Visibility, now_rfc3339,
+    ArtifactKind, ArtifactMeta, ConflictKind, ConflictRecord, DiscoveredModels, ExperimentRecord,
+    ExperimentVerdict, HarnessId, JudgeJob, JudgePlan, JudgePlanAction, MachineInfo, Origin,
+    OsTarget, OutcomeRecord, OutcomeResult, RecommendationAction, SkillDelivery,
+    SkillRecommendation, Tombstone, UsageEvent, Visibility, now_rfc3339,
 };
 use sm_vault::Vault;
 
@@ -47,6 +48,21 @@ pub struct ArtifactFilter {
     pub updates_only: bool,
     /// Optional explicit allowlist of IDs (e.g., members of a skill group).
     pub only_ids: Option<Vec<String>>,
+}
+
+/// Local BM25 relevance match returned by the fast prompt router.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptMatch {
+    /// Skill slug identifier.
+    pub skill_id: String,
+    /// Display name.
+    pub name: String,
+    /// Concise skill description.
+    pub description: String,
+    /// Collection name.
+    pub collection: String,
+    /// Positive relevance score (higher is better).
+    pub score: f64,
 }
 
 /// Combined catalog metadata + token estimates + usage aggregates.
@@ -387,6 +403,38 @@ impl Store {
              CREATE TABLE IF NOT EXISTS project_aliases (
                  project_hash TEXT PRIMARY KEY,
                  alias TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS judge_plans (
+                 id TEXT PRIMARY KEY,
+                 scope TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 backend_used TEXT NOT NULL,
+                 model_used TEXT NOT NULL,
+                 summary TEXT NOT NULL,
+                 actions_json TEXT NOT NULL,
+                 created_at TEXT NOT NULL,
+                 applied_at TEXT,
+                 git_commit_before TEXT
+             );
+
+             CREATE TABLE IF NOT EXISTS judge_jobs (
+                 id TEXT PRIMARY KEY,
+                 job_type TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 payload_json TEXT NOT NULL,
+                 claimed_by TEXT,
+                 result_plan_id TEXT,
+                 error TEXT,
+                 created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS judge_models_cache (
+                 harness TEXT PRIMARY KEY,
+                 machine_name TEXT NOT NULL,
+                 models_json TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
              );",
         )?;
         Ok(())
@@ -847,6 +895,18 @@ impl Store {
     /// # Errors
     /// Returns [`StoreError`] on SQLite failure.
     pub fn recommendations(&self, cold_days: u64) -> Result<Vec<SkillRecommendation>, StoreError> {
+        self.recommendations_excluding(cold_days, &BTreeSet::new())
+    }
+
+    /// Generates cleanup recommendations while protecting `excluded_ids` (e.g., pinned global skills).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub fn recommendations_excluding(
+        &self,
+        cold_days: u64,
+        excluded_ids: &BTreeSet<String>,
+    ) -> Result<Vec<SkillRecommendation>, StoreError> {
         let rows = self.list_artifacts(
             &ArtifactFilter {
                 kind: Some(ArtifactKind::Skill),
@@ -863,7 +923,7 @@ impl Store {
 
         let mut recs = Vec::new();
         for row in rows {
-            if row.meta.origin == Origin::Builtin {
+            if row.meta.origin == Origin::Builtin || excluded_ids.contains(&row.meta.id) {
                 continue;
             }
             let oc = outcome_map.get(row.meta.id.as_str()).copied();
@@ -1606,6 +1666,320 @@ impl Store {
         Ok(rows.filter_map(Result::ok).collect())
     }
 
+    /// Saves or replaces a [`JudgePlan`] record.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on serialization or SQLite failure.
+    pub fn save_judge_plan(&self, plan: &JudgePlan) -> Result<(), StoreError> {
+        let actions_json = serde_json::to_string(&plan.actions)?;
+        let conn = self.conn.lock().expect("store lock poisoned");
+        conn.execute(
+            "INSERT OR REPLACE INTO judge_plans (
+                id, scope, status, backend_used, model_used, summary,
+                actions_json, created_at, applied_at, git_commit_before
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                plan.id,
+                plan.scope,
+                plan.status,
+                plan.backend_used,
+                plan.model_used,
+                plan.summary,
+                actions_json,
+                plan.created_at,
+                plan.applied_at,
+                plan.git_commit_before,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fetches one [`JudgePlan`] by ID.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub fn get_judge_plan(&self, id: &str) -> Result<Option<JudgePlan>, StoreError> {
+        let conn = self.conn.lock().expect("store lock poisoned");
+        conn.query_row(
+            "SELECT id, scope, status, backend_used, model_used, summary,
+                    actions_json, created_at, applied_at, git_commit_before
+             FROM judge_plans WHERE id = ?1",
+            params![id],
+            row_to_judge_plan,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Lists recent [`JudgePlan`] records newest first.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub fn list_judge_plans(&self, limit: usize) -> Result<Vec<JudgePlan>, StoreError> {
+        let conn = self.conn.lock().expect("store lock poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, scope, status, backend_used, model_used, summary,
+                    actions_json, created_at, applied_at, git_commit_before
+             FROM judge_plans ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], row_to_judge_plan)?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// Updates status, actions, application timestamp, and rollback commit SHA on a [`JudgePlan`].
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on serialization or SQLite failure.
+    pub fn update_judge_plan_status(
+        &self,
+        id: &str,
+        status: &str,
+        actions: &[JudgePlanAction],
+        applied_at: Option<&str>,
+        git_commit_before: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let actions_json = serde_json::to_string(actions)?;
+        let conn = self.conn.lock().expect("store lock poisoned");
+        conn.execute(
+            "UPDATE judge_plans
+             SET status = ?2, actions_json = ?3, applied_at = ?4, git_commit_before = ?5
+             WHERE id = ?1",
+            params![id, status, actions_json, applied_at, git_commit_before],
+        )?;
+        Ok(())
+    }
+
+    /// Enqueues a new pending [`JudgeJob`] for execution by an online daemon.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub fn enqueue_judge_job(
+        &self,
+        job_type: &str,
+        payload_json: &str,
+    ) -> Result<JudgeJob, StoreError> {
+        let now = now_rfc3339();
+        let job = JudgeJob {
+            id: Uuid::new_v4().to_string(),
+            job_type: job_type.to_owned(),
+            status: "pending".to_owned(),
+            payload_json: payload_json.to_owned(),
+            claimed_by: None,
+            result_plan_id: None,
+            error: None,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let conn = self.conn.lock().expect("store lock poisoned");
+        conn.execute(
+            "INSERT INTO judge_jobs (
+                id, job_type, status, payload_json, claimed_by, result_plan_id, error, created_at, updated_at
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                job.id,
+                job.job_type,
+                job.status,
+                job.payload_json,
+                job.claimed_by,
+                job.result_plan_id,
+                job.error,
+                job.created_at,
+                job.updated_at,
+            ],
+        )?;
+        Ok(job)
+    }
+
+    /// Lists recent [`JudgeJob`] rows newest first.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub fn list_judge_jobs(&self, limit: usize) -> Result<Vec<JudgeJob>, StoreError> {
+        let conn = self.conn.lock().expect("store lock poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, job_type, status, payload_json, claimed_by, result_plan_id, error, created_at, updated_at
+             FROM judge_jobs ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], row_to_judge_job)?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// Atomically claims the oldest pending job (or reclaims a stale claimed job older than 10 minutes).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub fn claim_next_judge_job(&self, machine_name: &str) -> Result<Option<JudgeJob>, StoreError> {
+        let stale_cutoff = (Timestamp::now() - jiff::SignedDuration::from_mins(10)).to_string();
+        let now = now_rfc3339();
+        let mut conn = self.conn.lock().expect("store lock poisoned");
+        let tx = conn.transaction()?;
+        let found: Option<String> = tx
+            .query_row(
+                "SELECT id FROM judge_jobs
+                 WHERE status = 'pending' OR (status = 'claimed' AND updated_at < ?1)
+                 ORDER BY created_at ASC LIMIT 1",
+                params![stale_cutoff],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(job_id) = found else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        tx.execute(
+            "UPDATE judge_jobs SET status = 'claimed', claimed_by = ?2, updated_at = ?3 WHERE id = ?1",
+            params![job_id, machine_name, now],
+        )?;
+        let job = tx.query_row(
+            "SELECT id, job_type, status, payload_json, claimed_by, result_plan_id, error, created_at, updated_at
+             FROM judge_jobs WHERE id = ?1",
+            params![job_id],
+            row_to_judge_job,
+        )?;
+        tx.commit()?;
+        Ok(Some(job))
+    }
+
+    /// Marks a [`JudgeJob`] completed and links its optional resulting plan ID.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub fn complete_judge_job(
+        &self,
+        job_id: &str,
+        result_plan_id: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store lock poisoned");
+        conn.execute(
+            "UPDATE judge_jobs SET status = 'completed', result_plan_id = ?2, error = NULL, updated_at = ?3
+             WHERE id = ?1",
+            params![job_id, result_plan_id, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Marks a [`JudgeJob`] failed with a concise diagnostic message.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub fn fail_judge_job(&self, job_id: &str, error: &str) -> Result<(), StoreError> {
+        let truncated: String = error.chars().take(500).collect();
+        let conn = self.conn.lock().expect("store lock poisoned");
+        conn.execute(
+            "UPDATE judge_jobs SET status = 'failed', error = ?2, updated_at = ?3
+             WHERE id = ?1",
+            params![job_id, truncated, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Stores discovered model IDs for a harness or `"http"` endpoint.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on serialization or SQLite failure.
+    pub fn save_discovered_models(&self, entry: &DiscoveredModels) -> Result<(), StoreError> {
+        let json = serde_json::to_string(&entry.models)?;
+        let conn = self.conn.lock().expect("store lock poisoned");
+        conn.execute(
+            "INSERT OR REPLACE INTO judge_models_cache (harness, machine_name, models_json, updated_at)
+             VALUES (?1,?2,?3,?4)",
+            params![entry.harness, entry.machine_name, json, entry.updated_at],
+        )?;
+        Ok(())
+    }
+
+    /// Lists all cached discovered-model entries.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub fn list_discovered_models(&self) -> Result<Vec<DiscoveredModels>, StoreError> {
+        let conn = self.conn.lock().expect("store lock poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT harness, machine_name, models_json, updated_at
+             FROM judge_models_cache ORDER BY harness ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let json: String = r.get(2)?;
+            let models: Vec<String> = serde_json::from_str(&json).unwrap_or_default();
+            Ok(DiscoveredModels {
+                harness: r.get(0)?,
+                machine_name: r.get(1)?,
+                models,
+                updated_at: r.get(3)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// Ranks enabled `on_demand` skills against `prompt` using local SQLite FTS5 BM25.
+    ///
+    /// Never logs, stores, or persists `prompt`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub fn rank_on_demand_for_prompt(
+        &self,
+        prompt: &str,
+        exclude_ids: &BTreeSet<String>,
+        limit: usize,
+    ) -> Result<Vec<PromptMatch>, StoreError> {
+        let fts_query = build_prompt_fts_query(prompt);
+        if fts_query.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().expect("store lock poisoned");
+        let fetch_limit = (limit * 4).max(16) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT a.id, a.name, a.description, a.collection, a.meta_json,
+                    bm25(artifacts_fts, 0.0, 4.0, 5.0, 6.0, 2.0, 3.0, 1.0) AS rank
+             FROM artifacts_fts
+             JOIN artifacts a ON a.kind = artifacts_fts.kind AND a.id = artifacts_fts.id
+             WHERE artifacts_fts MATCH ?1
+               AND a.kind = 'skill'
+               AND a.delivery = 'on_demand'
+             ORDER BY rank ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![fts_query, fetch_limit], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, f64>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for item in rows.flatten() {
+            let (skill_id, name, description, collection, meta_json, raw_bm25) = item;
+            if exclude_ids.contains(&skill_id) {
+                continue;
+            }
+            if let Ok(meta) = serde_json::from_str::<ArtifactMeta>(&meta_json)
+                && !meta.enabled
+            {
+                continue;
+            }
+            out.push(PromptMatch {
+                skill_id,
+                name,
+                description,
+                collection,
+                score: -raw_bm25,
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        Ok(out)
+    }
+
     fn load_usage_aggregates(&self) -> Result<HashMap<String, SkillUsageSummary>, StoreError> {
         let conn = self.conn.lock().expect("store lock poisoned");
         let mut stmt = conn.prepare(
@@ -1653,6 +2027,78 @@ impl Store {
             }
         }
         Ok(map)
+    }
+}
+
+fn row_to_judge_plan(r: &rusqlite::Row<'_>) -> rusqlite::Result<JudgePlan> {
+    let actions_json: String = r.get(6)?;
+    let actions: Vec<JudgePlanAction> = serde_json::from_str(&actions_json).unwrap_or_default();
+    Ok(JudgePlan {
+        id: r.get(0)?,
+        scope: r.get(1)?,
+        status: r.get(2)?,
+        backend_used: r.get(3)?,
+        model_used: r.get(4)?,
+        summary: r.get(5)?,
+        actions,
+        created_at: r.get(7)?,
+        applied_at: r.get(8)?,
+        git_commit_before: r.get(9)?,
+    })
+}
+
+fn row_to_judge_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<JudgeJob> {
+    Ok(JudgeJob {
+        id: r.get(0)?,
+        job_type: r.get(1)?,
+        status: r.get(2)?,
+        payload_json: r.get(3)?,
+        claimed_by: r.get(4)?,
+        result_plan_id: r.get(5)?,
+        error: r.get(6)?,
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
+    })
+}
+
+fn build_prompt_fts_query(raw: &str) -> String {
+    const STOPWORDS: &[&str] = &[
+        "the", "and", "for", "with", "this", "that", "from", "have", "need", "want", "how", "make",
+        "help", "can", "you", "your", "our", "into", "about", "when", "what", "please", "use",
+        "using", "para", "com", "uma", "uns", "umas", "que", "por", "como", "fazer", "preciso",
+        "quero", "pode", "isso", "esse", "essa", "este", "esta", "dos", "das", "nos", "nas",
+        "pelo", "pela", "sobre", "meu", "minha", "seu", "sua", "mais", "tem", "ter", "nao", "não",
+        "sim", "vai", "ser", "foi",
+    ];
+    let mut terms = Vec::new();
+    let mut buf = String::new();
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                buf.push(lc);
+            }
+        } else if !buf.is_empty() {
+            push_prompt_term(&mut terms, &buf, STOPWORDS);
+            buf.clear();
+        }
+    }
+    if !buf.is_empty() {
+        push_prompt_term(&mut terms, &buf, STOPWORDS);
+    }
+    terms
+        .into_iter()
+        .take(12)
+        .map(|t| format!("\"{t}\"*"))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+fn push_prompt_term(terms: &mut Vec<String>, raw: &str, stopwords: &[&str]) {
+    if raw.chars().count() < 3 || stopwords.contains(&raw) {
+        return;
+    }
+    if !terms.iter().any(|t| t == raw) {
+        terms.push(raw.to_owned());
     }
 }
 
@@ -1781,5 +2227,148 @@ mod tests {
         assert!((sum.taxa_revert - 0.5).abs() < 1e-6);
         assert_eq!(sum.experimentos.prazo_vencido, 1);
         assert_eq!(sum.experimentos.mortos_no_prazo, 1);
+    }
+
+    #[test]
+    fn rank_on_demand_for_prompt_and_pinned_recommendations() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let vault = Vault::open_or_init(dir.path().join("vault")).unwrap();
+        let store = Store::open_in_memory().unwrap();
+
+        let make = |id: &str, desc: &str, delivery: SkillDelivery, enabled: bool| ArtifactMeta {
+            id: id.to_owned(),
+            kind: ArtifactKind::Skill,
+            name: id.to_owned(),
+            description: desc.to_owned(),
+            collection: "test".to_owned(),
+            tags: Vec::new(),
+            clients: None,
+            os: None,
+            delivery,
+            enabled,
+            visibility: Visibility::Private,
+            license: None,
+            origin: Origin::Local,
+            destination: None,
+            gate_scope: None,
+            legal_gate: false,
+            windows_source: None,
+            windows_launcher: None,
+            installed_key: None,
+            omp_group: None,
+            content_hash: String::new(),
+            revision: 1,
+            base_revision: 0,
+            updated_at: now_rfc3339(),
+            updated_by_machine: "test".to_owned(),
+        };
+
+        let files_imob = BTreeMap::from([(
+            "SKILL.md".to_owned(),
+            (
+                b"# Imobiliario\nusucapiao extraordinaria matricula registro\n".to_vec(),
+                false,
+            ),
+        )]);
+        vault
+            .write_artifact_files(
+                make(
+                    "imobiliario-demo",
+                    "Usucapiao, compra e venda e registro de imoveis",
+                    SkillDelivery::OnDemand,
+                    true,
+                ),
+                &files_imob,
+                "imob",
+            )
+            .unwrap();
+        let files_native = BTreeMap::from([(
+            "SKILL.md".to_owned(),
+            (b"# Native\nusucapiao\n".to_vec(), false),
+        )]);
+        vault
+            .write_artifact_files(
+                make(
+                    "native-pinned",
+                    "Usucapiao native skill",
+                    SkillDelivery::Native,
+                    true,
+                ),
+                &files_native,
+                "nat",
+            )
+            .unwrap();
+        let files_dis = BTreeMap::from([(
+            "SKILL.md".to_owned(),
+            (b"# Disabled\nusucapiao\n".to_vec(), false),
+        )]);
+        vault
+            .write_artifact_files(
+                make(
+                    "disabled-demo",
+                    "Usucapiao disabled",
+                    SkillDelivery::OnDemand,
+                    false,
+                ),
+                &files_dis,
+                "dis",
+            )
+            .unwrap();
+        store.rebuild_from_vault(&vault).unwrap();
+
+        let hits = store
+            .rank_on_demand_for_prompt(
+                "preciso redigir uma peticao de usucapiao extraordinaria",
+                &BTreeSet::new(),
+                5,
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].skill_id, "imobiliario-demo");
+        assert!(hits[0].score > 0.0);
+
+        let excluded = BTreeSet::from(["native-pinned".to_owned()]);
+        let recs = store.recommendations_excluding(30, &excluded).unwrap();
+        assert!(recs.iter().all(|r| r.skill_id != "native-pinned"));
+    }
+
+    #[test]
+    fn judge_jobs_claim_complete_and_plans_crud() {
+        let store = Store::open_in_memory().unwrap();
+        let job = store.enqueue_judge_job("curate", "{}").unwrap();
+        let claimed = store.claim_next_judge_job("omarchy").unwrap().unwrap();
+        assert_eq!(claimed.id, job.id);
+        assert_eq!(claimed.status, "claimed");
+        assert_eq!(claimed.claimed_by.as_deref(), Some("omarchy"));
+        assert!(store.claim_next_judge_job("mac-mini").unwrap().is_none());
+
+        let plan = JudgePlan {
+            id: "plan-1".to_owned(),
+            scope: "curate".to_owned(),
+            status: "pending_review".to_owned(),
+            backend_used: "acp".to_owned(),
+            model_used: "mock-model".to_owned(),
+            summary: "Sample plan".to_owned(),
+            actions: Vec::new(),
+            created_at: now_rfc3339(),
+            applied_at: None,
+            git_commit_before: None,
+        };
+        store.save_judge_plan(&plan).unwrap();
+        store.complete_judge_job(&job.id, Some(&plan.id)).unwrap();
+        let jobs = store.list_judge_jobs(5).unwrap();
+        assert_eq!(jobs[0].status, "completed");
+        assert_eq!(jobs[0].result_plan_id.as_deref(), Some("plan-1"));
+        assert_eq!(store.list_judge_plans(5).unwrap().len(), 1);
+
+        store
+            .save_discovered_models(&DiscoveredModels {
+                harness: "omp".to_owned(),
+                machine_name: "omarchy".to_owned(),
+                models: vec!["model-a".to_owned(), "model-b".to_owned()],
+                updated_at: now_rfc3339(),
+            })
+            .unwrap();
+        assert_eq!(store.list_discovered_models().unwrap()[0].models.len(), 2);
     }
 }

@@ -13,9 +13,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sm_core::i18n::{I18n, Lang};
 use sm_core::model::{
-    ArtifactKind, ArtifactMeta, HarnessId, MachineInfo, Origin, RecommendationAction,
-    SkillDelivery, SkillGroup, Visibility, now_rfc3339,
+    ArtifactKind, ArtifactMeta, DiscoveredModels, HarnessId, JudgeBackend, JudgePlan, MachineInfo,
+    Origin, ProjectProfile, PromptJudgeMode, RecommendationAction, SkillDelivery, SkillGroup,
+    Visibility, now_rfc3339,
 };
+use sm_judge::{apply_judge_plan, fetch_http_models, has_api_key, run_curate_judge, save_api_key};
 use sm_mcp::McpServer;
 use sm_store::{ArtifactFilter, Store};
 use sm_sync::{
@@ -45,6 +47,8 @@ pub struct AppState {
     pub machine_id: String,
     /// Home directory path.
     pub home_dir: PathBuf,
+    /// Data directory path (holds SQLite, spool, and owner-only key files).
+    pub data_dir: PathBuf,
     /// Cold-skill threshold in days.
     pub cold_days: u64,
     /// Whether `/mcp` endpoint is enabled.
@@ -77,6 +81,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/groups/{id}/toggle", post(groups_toggle))
         .route("/groups/{id}/delivery", post(groups_delivery))
         .route("/groups/{id}/delete", post(groups_delete))
+        .route("/projects", get(projects_get))
+        .route("/projects/save", post(projects_save))
+        .route("/projects/{id}/delete", post(projects_delete))
+        .route("/judge", get(judge_get))
+        .route("/judge/config", post(judge_config_save))
+        .route("/judge/api-key", post(judge_api_key_save))
+        .route("/judge/run/curate", post(judge_run_curate))
+        .route("/judge/run/models", post(judge_run_models))
+        .route("/judge/plans/{id}/apply", post(judge_plan_apply))
+        .route("/judge/plans/{id}/dismiss", post(judge_plan_dismiss))
+        .route("/judge/plans/{id}/rollback", post(judge_plan_rollback))
         .route("/artifact/{kind}/{id}", get(artifact_get))
         .route("/artifact/{kind}/{id}/save", post(artifact_save))
         .route("/artifact/{kind}/{id}/meta", post(artifact_meta_save))
@@ -108,6 +123,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/catalog", get(api_catalog))
         .route("/api/v1/advisor", get(api_advisor))
         .route("/api/v1/groups", get(api_groups))
+        .route("/api/v1/projects", get(api_projects))
+        .route("/api/v1/judge/config", get(api_judge_config))
+        .route("/api/v1/judge/plans", get(api_judge_plans))
+        .route("/api/v1/judge/jobs", get(api_judge_jobs))
+        .route("/api/v1/judge/jobs/enqueue", post(api_judge_jobs_enqueue))
+        .route("/api/v1/judge/jobs/claim", post(api_judge_jobs_claim))
+        .route(
+            "/api/v1/judge/jobs/{id}/complete",
+            post(api_judge_jobs_complete),
+        )
+        .route("/api/v1/judge/jobs/{id}/fail", post(api_judge_jobs_fail))
+        .route("/api/v1/judge/models", get(api_judge_models))
+        .route("/api/v1/judge/models/report", post(api_judge_models_report))
         .route("/api/v1/conflicts", get(api_conflicts))
         .route("/api/v1/preview", post(api_preview));
 
@@ -325,9 +353,10 @@ async fn dashboard_get(State(state): State<AppState>, headers: HeaderMap) -> Res
         .dashboard_stats(state.cold_days)
         .unwrap_or_default();
     let budgets = state.store.harness_token_budgets().unwrap_or_default();
+    let pinned = state.vault.pinned_global_skill_ids().unwrap_or_default();
     let recs = state
         .store
-        .recommendations(state.cold_days)
+        .recommendations_excluding(state.cold_days, &pinned)
         .unwrap_or_default();
     let top = state.store.usage_summary().unwrap_or_default();
     let by_h = state.store.usage_by_harness().unwrap_or_default();
@@ -512,9 +541,10 @@ async fn advisor_get(
         return r;
     }
     let i18n = i18n_for(&state, &headers);
+    let pinned = state.vault.pinned_global_skill_ids().unwrap_or_default();
     let recs = state
         .store
-        .recommendations(state.cold_days)
+        .recommendations_excluding(state.cold_days, &pinned)
         .unwrap_or_default();
     let stats = state
         .store
@@ -535,9 +565,10 @@ async fn advisor_apply_unused(State(state): State<AppState>, headers: HeaderMap)
     if let Err(r) = require_same_origin(&headers) {
         return r;
     }
+    let pinned = state.vault.pinned_global_skill_ids().unwrap_or_default();
     let recs = state
         .store
-        .recommendations(state.cold_days)
+        .recommendations_excluding(state.cold_days, &pinned)
         .unwrap_or_default();
     let mut moved = 0usize;
     for r in recs {
@@ -704,6 +735,357 @@ async fn groups_delete(
     }
     let _ = state.vault.delete_group(&id, &format!("delete group {id}"));
     Redirect::to("/groups?notice=Group+deleted").into_response()
+}
+
+async fn projects_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<NoticeQuery>,
+) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    let i18n = i18n_for(&state, &headers);
+    let projects = state.vault.list_projects().unwrap_or_default();
+    let groups = state.vault.list_groups().unwrap_or_default();
+    html_resp(views::projects_page(
+        &i18n,
+        &projects,
+        &groups,
+        q.notice.as_deref(),
+    ))
+}
+
+async fn projects_save(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    raw: axum::body::Bytes,
+) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    if let Err(r) = require_same_origin(&headers) {
+        return r;
+    }
+    let pairs = form_urlencoded_parse(&raw);
+    let mut id = String::new();
+    let mut name = String::new();
+    let mut description = String::new();
+    let mut path_patterns = Vec::new();
+    let mut groups = Vec::new();
+    let mut enable_skills = Vec::new();
+    let mut disable_skills = Vec::new();
+    let mut sensitive = false;
+    for (k, v) in pairs {
+        match k.as_str() {
+            "id" => id = slugify(&v),
+            "name" => name = v.trim().to_owned(),
+            "description" => description = v.trim().to_owned(),
+            "path_patterns" => path_patterns = split_csv(&v),
+            "groups" => groups.push(v),
+            "enable_skills" => enable_skills = split_csv(&v),
+            "disable_skills" => disable_skills = split_csv(&v),
+            "sensitive" => sensitive = v == "true" || v == "on",
+            _ => {}
+        }
+    }
+    if !id.is_empty() {
+        let existing = state
+            .vault
+            .list_projects()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|p| p.id == id);
+        let hashes = existing.map(|e| e.project_hashes).unwrap_or_default();
+        let _ = state.vault.upsert_project(
+            ProjectProfile {
+                id: id.clone(),
+                name: if name.is_empty() { id.clone() } else { name },
+                description,
+                path_patterns,
+                project_hashes: hashes,
+                groups,
+                enable_skills,
+                disable_skills,
+                sensitive,
+                enabled: true,
+                deleted: false,
+                updated_at: now_rfc3339(),
+            },
+            &format!("upsert project {id}"),
+        );
+    }
+    Redirect::to("/projects?notice=Project+saved").into_response()
+}
+
+async fn projects_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    if let Err(r) = require_same_origin(&headers) {
+        return r;
+    }
+    let _ = state
+        .vault
+        .delete_project(&id, &format!("delete project {id}"));
+    Redirect::to("/projects?notice=Project+deleted").into_response()
+}
+
+async fn judge_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<NoticeQuery>,
+) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    let i18n = i18n_for(&state, &headers);
+    let cfg = state.vault.get_judge_config().unwrap_or_default();
+    let has_key = has_api_key(&state.data_dir.join("judge-api-key"));
+    let groups = state.vault.list_groups().unwrap_or_default();
+    let discovered = state.store.list_discovered_models().unwrap_or_default();
+    let jobs = state.store.list_judge_jobs(10).unwrap_or_default();
+    let plans = state.store.list_judge_plans(15).unwrap_or_default();
+    html_resp(views::judge_page(
+        &i18n,
+        &cfg,
+        has_key,
+        &groups,
+        &discovered,
+        &jobs,
+        &plans,
+        q.notice.as_deref(),
+    ))
+}
+
+async fn judge_config_save(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    raw: axum::body::Bytes,
+) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    if let Err(r) = require_same_origin(&headers) {
+        return r;
+    }
+    let pairs = form_urlencoded_parse(&raw);
+    let mut cfg = state.vault.get_judge_config().unwrap_or_default();
+    cfg.pinned_global_groups.clear();
+    cfg.auto_detect_projects = false;
+    cfg.allow_description_edits = false;
+    for (k, v) in pairs {
+        match k.as_str() {
+            "backend" => {
+                if let Ok(b) = v.parse::<JudgeBackend>() {
+                    cfg.backend = b;
+                }
+            }
+            "acp_harness" => cfg.acp_harness = v.trim().to_owned(),
+            "acp_args" => cfg.acp_args = split_csv(&v),
+            "http_base_url" => cfg.http_base_url = v.trim().to_owned(),
+            "model" => cfg.model = v.trim().to_owned(),
+            "fallback_models" => cfg.fallback_models = split_csv(&v),
+            "prompt_mode" => {
+                if let Ok(pm) = v.parse::<PromptJudgeMode>() {
+                    cfg.prompt_mode = pm;
+                }
+            }
+            "max_prompt_suggestions" => {
+                if let Ok(n) = v.trim().parse::<usize>() {
+                    cfg.max_prompt_suggestions = n.clamp(1, 8);
+                }
+            }
+            "hybrid_timeout_ms" => {
+                if let Ok(ms) = v.trim().parse::<u64>() {
+                    cfg.hybrid_timeout_ms = ms.clamp(500, 10_000);
+                }
+            }
+            "pinned_global_groups" => cfg.pinned_global_groups.push(v),
+            "pinned_global_skills" => cfg.pinned_global_skills = split_csv(&v),
+            "auto_detect_projects" => cfg.auto_detect_projects = v == "true" || v == "on",
+            "allow_description_edits" => cfg.allow_description_edits = v == "true" || v == "on",
+            _ => {}
+        }
+    }
+    let _ = state.vault.save_judge_config(cfg, "update judge config");
+    Redirect::to("/judge?notice=Judge+config+saved").into_response()
+}
+
+#[derive(Deserialize)]
+struct ApiKeyForm {
+    api_key: String,
+}
+
+async fn judge_api_key_save(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<ApiKeyForm>,
+) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    if let Err(r) = require_same_origin(&headers) {
+        return r;
+    }
+    let key_path = state.data_dir.join("judge-api-key");
+    let notice = match save_api_key(&key_path, &form.api_key) {
+        Ok(()) => "API+key+saved+(0600)",
+        Err(_) => "API+key+rejected",
+    };
+    Redirect::to(&format!("/judge?notice={notice}")).into_response()
+}
+
+async fn judge_run_curate(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    if let Err(r) = require_same_origin(&headers) {
+        return r;
+    }
+    let cfg = state.vault.get_judge_config().unwrap_or_default();
+    let notice = match cfg.backend {
+        JudgeBackend::Http => {
+            match run_curate_judge(
+                &state.vault,
+                &state.store,
+                &state.data_dir.join("judge-api-key"),
+            )
+            .await
+            {
+                Ok(_) => "Curate+plan+created",
+                Err(_) => "HTTP+curate+failed",
+            }
+        }
+        JudgeBackend::Acp => {
+            let _ = state.store.enqueue_judge_job("curate", "{}");
+            "Queued+curate+job+for+online+ACP+daemon"
+        }
+        JudgeBackend::Disabled => "Judge+backend+is+disabled",
+    };
+    Redirect::to(&format!("/judge?notice={notice}")).into_response()
+}
+
+async fn judge_run_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    if let Err(r) = require_same_origin(&headers) {
+        return r;
+    }
+    let cfg = state.vault.get_judge_config().unwrap_or_default();
+    let notice = match cfg.backend {
+        JudgeBackend::Http => {
+            match fetch_http_models(&cfg, &state.data_dir.join("judge-api-key")).await {
+                Ok(models) => {
+                    let _ = state.store.save_discovered_models(&DiscoveredModels {
+                        harness: "http".to_owned(),
+                        machine_name: state.machine_name.clone(),
+                        models,
+                        updated_at: now_rfc3339(),
+                    });
+                    "Models+refreshed"
+                }
+                Err(_) => "HTTP+model+discovery+failed",
+            }
+        }
+        JudgeBackend::Acp => {
+            let _ = state.store.enqueue_judge_job("discover_models", "{}");
+            "Queued+model+discovery+for+online+ACP+daemon"
+        }
+        JudgeBackend::Disabled => "Judge+backend+is+disabled",
+    };
+    Redirect::to(&format!("/judge?notice={notice}")).into_response()
+}
+
+async fn judge_plan_apply(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    raw: axum::body::Bytes,
+) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    if let Err(r) = require_same_origin(&headers) {
+        return r;
+    }
+    let selected: Vec<usize> = form_urlencoded_parse(&raw)
+        .into_iter()
+        .filter(|(k, _)| k == "action_idx")
+        .filter_map(|(_, v)| v.parse::<usize>().ok())
+        .collect();
+    let _ = apply_judge_plan(
+        &state.vault,
+        &state.store,
+        &id,
+        Some(&selected),
+        &state.machine_name,
+    );
+    Redirect::to("/judge?notice=Plan+actions+applied").into_response()
+}
+
+async fn judge_plan_dismiss(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    if let Err(r) = require_same_origin(&headers) {
+        return r;
+    }
+    if let Ok(Some(plan)) = state.store.get_judge_plan(&id) {
+        let _ = state.store.update_judge_plan_status(
+            &id,
+            "dismissed",
+            &plan.actions,
+            plan.applied_at.as_deref(),
+            plan.git_commit_before.as_deref(),
+        );
+    }
+    Redirect::to("/judge?notice=Plan+dismissed").into_response()
+}
+
+async fn judge_plan_rollback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = require_web_auth(&state, &headers) {
+        return r;
+    }
+    if let Err(r) = require_same_origin(&headers) {
+        return r;
+    }
+    let notice = if let Ok(Some(plan)) = state.store.get_judge_plan(&id)
+        && let Some(ref sha) = plan.git_commit_before
+        && state
+            .vault
+            .rollback_to_commit(sha, &format!("rollback judge plan {id}"))
+            .is_ok()
+    {
+        let _ = state.store.rebuild_from_vault(&state.vault);
+        let _ = state
+            .store
+            .update_judge_plan_status(&id, "dismissed", &plan.actions, None, None);
+        "Rolled+back+vault+to+pre-plan+commit"
+    } else {
+        "Rollback+unavailable"
+    };
+    Redirect::to(&format!("/judge?notice={notice}")).into_response()
+}
+
+fn split_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -1359,10 +1741,13 @@ async fn api_pull(
         }
     }
     let manifest = state.vault.load_manifest().unwrap_or_default();
+    let judge = (!manifest.judge.updated_at.is_empty()).then_some(manifest.judge);
     Json(PullResponse {
         bundles,
         tombstones: manifest.tombstones,
         groups: manifest.groups,
+        projects: manifest.projects,
+        judge,
     })
     .into_response()
 }
@@ -1477,10 +1862,11 @@ async fn api_advisor(State(state): State<AppState>, headers: HeaderMap) -> Respo
     if let Err(r) = require_api_auth(&state, &headers) {
         return r;
     }
+    let pinned = state.vault.pinned_global_skill_ids().unwrap_or_default();
     Json(
         state
             .store
-            .recommendations(state.cold_days)
+            .recommendations_excluding(state.cold_days, &pinned)
             .unwrap_or_default(),
     )
     .into_response()
@@ -1491,6 +1877,172 @@ async fn api_groups(State(state): State<AppState>, headers: HeaderMap) -> Respon
         return r;
     }
     Json(state.vault.list_groups().unwrap_or_default()).into_response()
+}
+
+async fn api_projects(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_api_auth(&state, &headers) {
+        return r;
+    }
+    Json(state.vault.list_projects().unwrap_or_default()).into_response()
+}
+
+async fn api_judge_config(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_api_auth(&state, &headers) {
+        return r;
+    }
+    let cfg = state.vault.get_judge_config().unwrap_or_default();
+    let key_status = if has_api_key(&state.data_dir.join("judge-api-key")) {
+        "configured"
+    } else {
+        "not_set"
+    };
+    Json(json!({ "config": cfg, "api_key": key_status })).into_response()
+}
+
+async fn api_judge_plans(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_api_auth(&state, &headers) {
+        return r;
+    }
+    Json(state.store.list_judge_plans(25).unwrap_or_default()).into_response()
+}
+
+async fn api_judge_jobs(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_api_auth(&state, &headers) {
+        return r;
+    }
+    Json(state.store.list_judge_jobs(25).unwrap_or_default()).into_response()
+}
+
+#[derive(Deserialize)]
+struct EnqueueJobReq {
+    job_type: String,
+    #[serde(default)]
+    payload: Value,
+}
+
+async fn api_judge_jobs_enqueue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<EnqueueJobReq>,
+) -> Response {
+    if let Err(r) = require_api_auth(&state, &headers) {
+        return r;
+    }
+    let payload_json = if req.payload.is_null() {
+        "{}".to_owned()
+    } else {
+        serde_json::to_string(&req.payload).unwrap_or_else(|_| "{}".to_owned())
+    };
+    match state.store.enqueue_judge_job(&req.job_type, &payload_json) {
+        Ok(job) => Json(job).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ClaimJobReq {
+    machine_name: String,
+}
+
+async fn api_judge_jobs_claim(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ClaimJobReq>,
+) -> Response {
+    if let Err(r) = require_api_auth(&state, &headers) {
+        return r;
+    }
+    match state.store.claim_next_judge_job(req.machine_name.trim()) {
+        Ok(job) => Json(json!({ "job": job })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CompleteJobReq {
+    plan: Option<JudgePlan>,
+}
+
+async fn api_judge_jobs_complete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<CompleteJobReq>,
+) -> Response {
+    if let Err(r) = require_api_auth(&state, &headers) {
+        return r;
+    }
+    let plan_id = if let Some(ref plan) = req.plan {
+        let _ = state.store.save_judge_plan(plan);
+        Some(plan.id.as_str())
+    } else {
+        None
+    };
+    match state.store.complete_judge_job(&id, plan_id) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct FailJobReq {
+    error: String,
+}
+
+async fn api_judge_jobs_fail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<FailJobReq>,
+) -> Response {
+    if let Err(r) = require_api_auth(&state, &headers) {
+        return r;
+    }
+    match state.store.fail_judge_job(&id, &req.error) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_judge_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_api_auth(&state, &headers) {
+        return r;
+    }
+    Json(state.store.list_discovered_models().unwrap_or_default()).into_response()
+}
+
+async fn api_judge_models_report(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(entry): Json<DiscoveredModels>,
+) -> Response {
+    if let Err(r) = require_api_auth(&state, &headers) {
+        return r;
+    }
+    match state.store.save_discovered_models(&entry) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
 }
 
 async fn api_conflicts(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -1559,34 +2111,44 @@ mod tests {
             machine_name: "srv".to_owned(),
             machine_id: "m1".to_owned(),
             home_dir: dir.path().to_path_buf(),
+            data_dir: dir.path().to_path_buf(),
             cold_days: 30,
             enable_mcp: true,
             default_lang: Lang::En,
         };
         let app = build_router(state);
 
-        for uri in [
-            "/",
-            "/catalog",
-            "/advisor",
-            "/groups",
-            "/artifact/skill/skill-meister",
-            "/machines",
-            "/telemetry",
-        ] {
-            let resp = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(uri)
-                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                        .header(header::ACCEPT_LANGUAGE, "pt-BR")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::OK, "route {uri}");
+        for lang_hdr in ["pt-BR", "en-US"] {
+            for uri in [
+                "/",
+                "/catalog",
+                "/advisor",
+                "/groups",
+                "/projects",
+                "/judge",
+                "/artifact/skill/skill-meister",
+                "/machines",
+                "/telemetry",
+                "/api/v1/projects",
+                "/api/v1/judge/config",
+                "/api/v1/judge/plans",
+                "/api/v1/judge/jobs",
+                "/api/v1/judge/models",
+            ] {
+                let resp = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(uri)
+                            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                            .header(header::ACCEPT_LANGUAGE, lang_hdr)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "route {uri} ({lang_hdr})");
+            }
         }
     }
 }

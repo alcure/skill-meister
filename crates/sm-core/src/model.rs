@@ -498,6 +498,352 @@ pub struct SkillGroup {
     pub updated_at: String,
 }
 
+/// Per-project skill activation profile synced across machines via the Vault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectProfile {
+    /// Unique slug identifier for this project profile.
+    pub id: String,
+    /// Human-readable project display name.
+    pub name: String,
+    /// Short description of the project stack or domain.
+    #[serde(default)]
+    pub description: String,
+    /// Wildcard path patterns matched against working directories (e.g., `**/my-app`).
+    #[serde(default)]
+    pub path_patterns: Vec<String>,
+    /// Privacy-preserving 16-hex-char project path hashes (`hash_project_path`).
+    #[serde(default)]
+    pub project_hashes: Vec<String>,
+    /// Skill group IDs enabled natively inside this project.
+    #[serde(default)]
+    pub groups: Vec<String>,
+    /// Additional individual skill IDs enabled natively inside this project.
+    #[serde(default)]
+    pub enable_skills: Vec<String>,
+    /// Skill IDs excluded from project-local materialization.
+    #[serde(default)]
+    pub disable_skills: Vec<String>,
+    /// Blocks external LLM prompt escalation for confidential or legal workspaces.
+    #[serde(default)]
+    pub sensitive: bool,
+    /// Whether this profile is active for automatic matching.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Soft-delete marker so deletions propagate cleanly during sync.
+    #[serde(default)]
+    pub deleted: bool,
+    /// Last modification timestamp (RFC 3339 UTC).
+    #[serde(default = "now_rfc3339")]
+    pub updated_at: String,
+}
+
+/// Execution backend used by the Judge/Curator subsystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgeBackend {
+    /// Invoke a local coding-agent harness over ACP JSON-RPC stdio.
+    #[default]
+    Acp,
+    /// Call an OpenAI-compatible HTTP endpoint (e.g., OpenRouter) using an owner-only key file.
+    Http,
+    /// Disable LLM Judge calls completely (keeps local FTS5 BM25 fast routing available).
+    Disabled,
+}
+
+impl JudgeBackend {
+    /// Canonical lowercase string identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Acp => "acp",
+            Self::Http => "http",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+impl fmt::Display for JudgeBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for JudgeBackend {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "acp" => Ok(Self::Acp),
+            "http" | "api" | "openrouter" => Ok(Self::Http),
+            "disabled" | "off" | "none" => Ok(Self::Disabled),
+            other => Err(format!(
+                "unsupported judge backend '{other}'; expected acp, http, or disabled"
+            )),
+        }
+    }
+}
+
+/// Prompt-time routing mode executed inside `UserPromptSubmit` hooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptJudgeMode {
+    /// Local SQLite FTS5 BM25 ranking only (<5 ms, 0 tokens, zero network).
+    #[default]
+    FastOnly,
+    /// BM25 first, escalating ambiguous non-sensitive prompts to ACP/HTTP within a strict timeout.
+    Hybrid,
+    /// Disable prompt-time skill suggestions completely.
+    Off,
+}
+
+impl PromptJudgeMode {
+    /// Canonical lowercase string identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FastOnly => "fast_only",
+            Self::Hybrid => "hybrid",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl fmt::Display for PromptJudgeMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PromptJudgeMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fast_only" | "fast-only" | "fast" | "bm25" => Ok(Self::FastOnly),
+            "hybrid" => Ok(Self::Hybrid),
+            "off" | "disabled" | "none" => Ok(Self::Off),
+            other => Err(format!(
+                "unsupported prompt judge mode '{other}'; expected fast_only, hybrid, or off"
+            )),
+        }
+    }
+}
+
+/// Vault-synced configuration for the Curator and Prompt Judge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgeConfig {
+    /// Backend selected for LLM curation and optional hybrid prompt escalation.
+    #[serde(default)]
+    pub backend: JudgeBackend,
+    /// Harness command name or path used for the ACP backend.
+    #[serde(default = "default_acp_harness")]
+    pub acp_harness: String,
+    /// Optional explicit CLI arguments passed when spawning the ACP harness.
+    #[serde(default)]
+    pub acp_args: Vec<String>,
+    /// Base URL for OpenAI-compatible HTTP endpoints.
+    #[serde(default = "default_http_base_url")]
+    pub http_base_url: String,
+    /// Primary model identifier (configured by user; empty by default).
+    #[serde(default)]
+    pub model: String,
+    /// Ordered fallback model identifiers tried if the primary model fails.
+    #[serde(default)]
+    pub fallback_models: Vec<String>,
+    /// Strategy used on `UserPromptSubmit`.
+    #[serde(default)]
+    pub prompt_mode: PromptJudgeMode,
+    /// Maximum number of on-demand skills suggested per prompt.
+    #[serde(default = "default_max_prompt_suggestions")]
+    pub max_prompt_suggestions: usize,
+    /// Timeout in milliseconds for optional hybrid prompt escalation.
+    #[serde(default = "default_hybrid_timeout_ms")]
+    pub hybrid_timeout_ms: u64,
+    /// Allow proposing project profiles automatically from structural repo markers.
+    #[serde(default = "default_true")]
+    pub auto_detect_projects: bool,
+    /// Allow Curator plans to propose concise `SKILL.md` frontmatter `description` rewrites.
+    #[serde(default = "default_true")]
+    pub allow_description_edits: bool,
+    /// Skill group IDs protected as always-global and native.
+    #[serde(default)]
+    pub pinned_global_groups: Vec<String>,
+    /// Individual skill IDs protected as always-global and native.
+    #[serde(default)]
+    pub pinned_global_skills: Vec<String>,
+    /// Last modification timestamp (RFC 3339 UTC); empty until explicitly configured.
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl Default for JudgeConfig {
+    fn default() -> Self {
+        Self {
+            backend: JudgeBackend::Acp,
+            acp_harness: default_acp_harness(),
+            acp_args: Vec::new(),
+            http_base_url: default_http_base_url(),
+            model: String::new(),
+            fallback_models: Vec::new(),
+            prompt_mode: PromptJudgeMode::FastOnly,
+            max_prompt_suggestions: default_max_prompt_suggestions(),
+            hybrid_timeout_ms: default_hybrid_timeout_ms(),
+            auto_detect_projects: true,
+            allow_description_edits: true,
+            pinned_global_groups: Vec::new(),
+            pinned_global_skills: Vec::new(),
+            updated_at: String::new(),
+        }
+    }
+}
+
+fn default_acp_harness() -> String {
+    "omp".to_owned()
+}
+
+fn default_http_base_url() -> String {
+    "https://openrouter.ai/api/v1".to_owned()
+}
+
+const fn default_max_prompt_suggestions() -> usize {
+    3
+}
+
+const fn default_hybrid_timeout_ms() -> u64 {
+    2500
+}
+
+/// Kind of change proposed inside a reviewable [`JudgePlan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgeActionKind {
+    /// Switch a skill between `native` and `on_demand` delivery.
+    SetDelivery,
+    /// Enable or disable a skill globally.
+    SetEnabled,
+    /// Create a new logical skill group.
+    CreateGroup,
+    /// Update members or metadata of an existing skill group.
+    UpdateGroup,
+    /// Create or update a per-project profile.
+    UpsertProject,
+    /// Rewrite a skill's concise `description` frontmatter field.
+    EditDescription,
+}
+
+impl JudgeActionKind {
+    /// Canonical lowercase string identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SetDelivery => "set_delivery",
+            Self::SetEnabled => "set_enabled",
+            Self::CreateGroup => "create_group",
+            Self::UpdateGroup => "update_group",
+            Self::UpsertProject => "upsert_project",
+            Self::EditDescription => "edit_description",
+        }
+    }
+}
+
+impl fmt::Display for JudgeActionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Single reviewable action proposed by the Curator or project auto-detector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgePlanAction {
+    /// Zero-based index inside the parent plan.
+    pub index: usize,
+    /// Action category.
+    pub kind: JudgeActionKind,
+    /// Target skill, group, or project ID.
+    pub target_id: String,
+    /// Concise human-readable description of the change.
+    pub summary: String,
+    /// Explanation of why this action is recommended.
+    #[serde(default)]
+    pub reason: String,
+    /// Structured payload applied when accepted.
+    pub payload: serde_json::Value,
+    /// Whether this item is selected for application by default.
+    #[serde(default = "default_true")]
+    pub selected: bool,
+    /// Whether this item has already been applied to the Vault.
+    #[serde(default)]
+    pub applied: bool,
+}
+
+/// Reviewable curation or project-detection plan produced by the Judge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgePlan {
+    /// Unique plan UUID.
+    pub id: String,
+    /// Scope (`curate` or `project_auto`).
+    pub scope: String,
+    /// Lifecycle status (`pending_review`, `applied`, `partially_applied`, `dismissed`).
+    pub status: String,
+    /// Backend that generated the plan (`acp`, `http`, or `local_heuristic`).
+    pub backend_used: String,
+    /// Model identifier that generated the plan (empty for local heuristics).
+    pub model_used: String,
+    /// High-level summary of the plan.
+    pub summary: String,
+    /// Proposed actions.
+    #[serde(default)]
+    pub actions: Vec<JudgePlanAction>,
+    /// Creation timestamp (RFC 3339 UTC).
+    pub created_at: String,
+    /// Application timestamp (RFC 3339 UTC), if applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_at: Option<String>,
+    /// Vault Git HEAD commit SHA captured before applying actions for rollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_commit_before: Option<String>,
+}
+
+/// Queued Judge job executed remotely by an online daemon with local ACP access.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgeJob {
+    /// Unique job UUID.
+    pub id: String,
+    /// Job category (`curate`, `project_auto`, or `discover_models`).
+    pub job_type: String,
+    /// Status (`pending`, `claimed`, `completed`, or `failed`).
+    pub status: String,
+    /// Optional JSON payload for job parameters.
+    #[serde(default)]
+    pub payload_json: String,
+    /// Machine name that claimed the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_by: Option<String>,
+    /// Resulting plan ID when the job produced a [`JudgePlan`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_plan_id: Option<String>,
+    /// Error description if execution failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Creation timestamp (RFC 3339 UTC).
+    pub created_at: String,
+    /// Last status change timestamp (RFC 3339 UTC).
+    pub updated_at: String,
+}
+
+/// Cached list of models discovered from an ACP harness or HTTP endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredModels {
+    /// Harness identifier or `"http"`.
+    pub harness: String,
+    /// Machine that performed discovery.
+    pub machine_name: String,
+    /// Discovered model identifiers.
+    pub models: Vec<String>,
+    /// Discovery timestamp (RFC 3339 UTC).
+    pub updated_at: String,
+}
+
 /// Recommended lifecycle action surfaced by the cleanup advisor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

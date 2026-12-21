@@ -1,6 +1,6 @@
 //! Directory-bundle Vault with automatic internal Git history and tar.gz serialization.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -19,10 +19,10 @@ use uuid::Uuid;
 use walkdir::WalkDir;
 
 use sm_core::builtin::{BUILTIN_SKILL_MD, BUILTIN_SKILL_NAME};
-use sm_core::frontmatter::parse_frontmatter;
+use sm_core::frontmatter::{parse_frontmatter, upsert_frontmatter_scalar};
 use sm_core::model::{
-    ArtifactKind, ArtifactMeta, Origin, SkillDelivery, SkillGroup, Tombstone, Visibility,
-    now_rfc3339,
+    ArtifactKind, ArtifactMeta, JudgeConfig, Origin, ProjectProfile, SkillDelivery, SkillGroup,
+    Tombstone, Visibility, hash_project_path, now_rfc3339,
 };
 use sm_core::tokens::{TokenEstimate, estimate_artifact_tokens};
 
@@ -53,6 +53,12 @@ pub struct VaultManifest {
     /// User-defined logical skill groups for bulk enable/disable/delivery management.
     #[serde(default)]
     pub groups: Vec<SkillGroup>,
+    /// Per-project skill activation profiles synced across machines.
+    #[serde(default)]
+    pub projects: Vec<ProjectProfile>,
+    /// Curator and prompt-router Judge configuration synced across machines.
+    #[serde(default)]
+    pub judge: JudgeConfig,
 }
 
 const fn default_version() -> u32 {
@@ -68,6 +74,8 @@ impl Default for VaultManifest {
             legal_gate_components: Vec::new(),
             tombstones: Vec::new(),
             groups: Vec::new(),
+            projects: Vec::new(),
+            judge: JudgeConfig::default(),
         }
     }
 }
@@ -243,6 +251,315 @@ impl Vault {
             }
         }
         Ok(removed)
+    }
+
+    /// Lists all active (non-deleted) per-project profiles sorted by lowercase name.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if reading `vault.toml` fails.
+    pub fn list_projects(&self) -> Result<Vec<ProjectProfile>, VaultError> {
+        let mut projects: Vec<ProjectProfile> = self
+            .load_manifest()?
+            .projects
+            .into_iter()
+            .filter(|p| !p.deleted)
+            .collect();
+        projects.sort_by_key(|p| p.name.to_lowercase());
+        Ok(projects)
+    }
+
+    /// Lists all project profiles including soft-deleted tombstones (for sync).
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if reading `vault.toml` fails.
+    pub fn list_all_projects_including_deleted(&self) -> Result<Vec<ProjectProfile>, VaultError> {
+        Ok(self.load_manifest()?.projects)
+    }
+
+    /// Creates or updates a project profile in `vault.toml` and commits to Git.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if validation, writing, or committing fails.
+    pub fn upsert_project(
+        &self,
+        mut project: ProjectProfile,
+        commit_msg: &str,
+    ) -> Result<ProjectProfile, VaultError> {
+        validate_id(&project.id)?;
+        sort_dedup(&mut project.path_patterns);
+        sort_dedup(&mut project.project_hashes);
+        sort_dedup(&mut project.groups);
+        sort_dedup(&mut project.enable_skills);
+        sort_dedup(&mut project.disable_skills);
+        project.deleted = false;
+        project.updated_at = now_rfc3339();
+        let mut manifest = self.load_manifest()?;
+        if let Some(slot) = manifest.projects.iter_mut().find(|p| p.id == project.id) {
+            *slot = project.clone();
+        } else {
+            manifest.projects.push(project.clone());
+        }
+        manifest.projects.sort_by(|a, b| a.id.cmp(&b.id));
+        self.save_manifest(&manifest)?;
+        if !commit_msg.is_empty() {
+            self.commit_all(commit_msg)?;
+        }
+        Ok(project)
+    }
+
+    /// Soft-deletes a project profile so the deletion propagates cleanly on sync.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if reading, writing, or committing fails.
+    pub fn delete_project(&self, project_id: &str, commit_msg: &str) -> Result<bool, VaultError> {
+        let mut manifest = self.load_manifest()?;
+        let mut changed = false;
+        if let Some(slot) = manifest
+            .projects
+            .iter_mut()
+            .find(|p| p.id == project_id && !p.deleted)
+        {
+            slot.deleted = true;
+            slot.enabled = false;
+            slot.updated_at = now_rfc3339();
+            changed = true;
+        }
+        if changed {
+            self.save_manifest(&manifest)?;
+            if !commit_msg.is_empty() {
+                self.commit_all(commit_msg)?;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Matches a working directory against Vault project profiles and optional `.skill-meister.toml`.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if reading `vault.toml` fails.
+    pub fn match_project(&self, cwd: &Path) -> Result<Option<ProjectProfile>, VaultError> {
+        let manifest = self.load_manifest()?;
+        let cwd_str = cwd.to_string_lossy().replace('\\', "/");
+        let cwd_norm = cwd_str.trim_end_matches('/');
+        let cwd_hash = hash_project_path(cwd_norm);
+
+        let mut matched = manifest.projects.into_iter().find(|p| {
+            !p.deleted
+                && p.enabled
+                && (p.project_hashes.iter().any(|h| h == &cwd_hash)
+                    || p.path_patterns.iter().any(|pat| glob_match(pat, cwd_norm)))
+        });
+
+        let override_path = cwd.join(".skill-meister.toml");
+        if override_path.is_file()
+            && let Ok(raw) = fs::read_to_string(&override_path)
+            && let Ok(ov) = toml::from_str::<ProjectOverride>(&raw)
+        {
+            let fallback_name = cwd
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("project")
+                .to_owned();
+            let fallback_id = slugify_simple(&fallback_name);
+            let mut base = matched.take().unwrap_or_else(|| ProjectProfile {
+                id: ov.id.clone().unwrap_or_else(|| fallback_id.clone()),
+                name: ov.name.clone().unwrap_or_else(|| fallback_name.clone()),
+                description: String::new(),
+                path_patterns: Vec::new(),
+                project_hashes: vec![cwd_hash.clone()],
+                groups: Vec::new(),
+                enable_skills: Vec::new(),
+                disable_skills: Vec::new(),
+                sensitive: false,
+                enabled: true,
+                deleted: false,
+                updated_at: now_rfc3339(),
+            });
+            if let Some(id) = ov.id
+                && !id.trim().is_empty()
+            {
+                base.id = id;
+            }
+            if let Some(name) = ov.name
+                && !name.trim().is_empty()
+            {
+                base.name = name;
+            }
+            if let Some(groups) = ov.groups {
+                base.groups = groups;
+                sort_dedup(&mut base.groups);
+            }
+            if let Some(en) = ov.enable_skills {
+                base.enable_skills = en;
+                sort_dedup(&mut base.enable_skills);
+            }
+            if let Some(dis) = ov.disable_skills {
+                base.disable_skills = dis;
+                sort_dedup(&mut base.disable_skills);
+            }
+            if let Some(sensitive) = ov.sensitive {
+                base.sensitive = sensitive;
+            }
+            matched = Some(base);
+        }
+
+        Ok(matched)
+    }
+
+    /// Expands a [`ProjectProfile`] into enabled Vault skill metadata entries.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if reading `vault.toml` fails.
+    pub fn resolve_project_skills(
+        &self,
+        profile: &ProjectProfile,
+    ) -> Result<Vec<ArtifactMeta>, VaultError> {
+        let manifest = self.load_manifest()?;
+        let mut ids = BTreeSet::new();
+        for skill_id in &profile.enable_skills {
+            ids.insert(skill_id.clone());
+        }
+        for group_id in &profile.groups {
+            if let Some(group) = manifest.groups.iter().find(|g| g.id == *group_id) {
+                for member in &group.members {
+                    ids.insert(member.clone());
+                }
+            }
+        }
+        for excluded in &profile.disable_skills {
+            ids.remove(excluded);
+        }
+        let mut out = Vec::new();
+        for id in ids {
+            if let Ok(meta) = self.load_meta(ArtifactKind::Skill, &id)
+                && meta.enabled
+            {
+                out.push(meta);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Loads the Judge/Curator configuration stored in `vault.toml`.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if reading `vault.toml` fails.
+    pub fn get_judge_config(&self) -> Result<JudgeConfig, VaultError> {
+        Ok(self.load_manifest()?.judge)
+    }
+
+    /// Saves the Judge/Curator configuration into `vault.toml` and commits to Git.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if writing or committing fails.
+    pub fn save_judge_config(
+        &self,
+        mut cfg: JudgeConfig,
+        commit_msg: &str,
+    ) -> Result<JudgeConfig, VaultError> {
+        sort_dedup(&mut cfg.fallback_models);
+        sort_dedup(&mut cfg.pinned_global_groups);
+        sort_dedup(&mut cfg.pinned_global_skills);
+        cfg.updated_at = now_rfc3339();
+        let mut manifest = self.load_manifest()?;
+        manifest.judge = cfg.clone();
+        self.save_manifest(&manifest)?;
+        if !commit_msg.is_empty() {
+            self.commit_all(commit_msg)?;
+        }
+        Ok(cfg)
+    }
+
+    /// Returns skill IDs protected as always-global and native (builtins + pinned skills/groups).
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if reading `vault.toml` or artifact metadata fails.
+    pub fn pinned_global_skill_ids(&self) -> Result<BTreeSet<String>, VaultError> {
+        let manifest = self.load_manifest()?;
+        let mut pinned = BTreeSet::new();
+        for s in &manifest.judge.pinned_global_skills {
+            pinned.insert(s.clone());
+        }
+        for group_id in &manifest.judge.pinned_global_groups {
+            if let Some(group) = manifest.groups.iter().find(|g| g.id == *group_id) {
+                for member in &group.members {
+                    pinned.insert(member.clone());
+                }
+            }
+        }
+        for meta in self.list_artifacts()? {
+            if meta.kind == ArtifactKind::Skill && meta.origin == Origin::Builtin {
+                pinned.insert(meta.id);
+            }
+        }
+        Ok(pinned)
+    }
+
+    /// Updates only the YAML frontmatter `description` of a skill's `SKILL.md` and commits.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if missing or saving fails.
+    pub fn update_skill_description(
+        &self,
+        id: &str,
+        new_description: &str,
+        machine_name: &str,
+    ) -> Result<ArtifactMeta, VaultError> {
+        let raw = self.read_bundle_file(ArtifactKind::Skill, id, "SKILL.md")?;
+        let updated = upsert_frontmatter_scalar(&raw, "description", new_description.trim());
+        self.save_bundle_file(ArtifactKind::Skill, id, "SKILL.md", &updated, machine_name)
+    }
+
+    /// Returns the current Vault Git HEAD commit SHA, if any commits exist yet.
+    #[must_use]
+    pub fn head_commit_sha(&self) -> Option<String> {
+        let repo = self.ensure_git_repo().ok()?;
+        let head = repo.head().ok()?;
+        head.target().map(|o| o.to_string())
+    }
+
+    /// Restores the Vault working tree to `commit_sha` and records a forward revert commit.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] if the commit is missing or Git operations fail.
+    pub fn rollback_to_commit(
+        &self,
+        commit_sha: &str,
+        message: &str,
+    ) -> Result<String, VaultError> {
+        let repo = self.ensure_git_repo()?;
+        let oid = Oid::from_str(commit_sha)?;
+        let commit = repo.find_commit(oid)?;
+        let tree = commit.tree()?;
+        let mut opts = git2::build::CheckoutBuilder::new();
+        opts.force();
+        repo.checkout_tree(tree.as_object(), Some(&mut opts))?;
+
+        // Remove artifacts created after `commit_sha` so manifest and bundles stay consistent.
+        let artifacts_root = self.root.join(ARTIFACTS_DIR);
+        if artifacts_root.is_dir() {
+            for kind in ArtifactKind::ALL {
+                let kind_dir = artifacts_root.join(kind.as_str());
+                if !kind_dir.is_dir() {
+                    continue;
+                }
+                let Ok(entries) = fs::read_dir(&kind_dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let rel = format!("{ARTIFACTS_DIR}/{}/{name}", kind.as_str());
+                    if tree.get_path(Path::new(&rel)).is_err() && entry.path().is_dir() {
+                        let _ = fs::remove_dir_all(entry.path());
+                    }
+                }
+            }
+        }
+
+        let new_sha = self
+            .commit_all(message)?
+            .unwrap_or_else(|| commit_sha.to_owned());
+        Ok(new_sha)
     }
 
     /// Enables or disables one artifact and commits to Git.
@@ -1186,6 +1503,116 @@ fn is_executable(path: &Path) -> bool {
     )
 }
 
+fn sort_dedup(items: &mut Vec<String>) {
+    items.retain(|s| !s.trim().is_empty());
+    for item in items.iter_mut() {
+        *item = item.trim().to_owned();
+    }
+    items.sort();
+    items.dedup();
+}
+
+fn slugify_simple(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let cleaned = out.trim_matches('-').to_owned();
+    if cleaned.is_empty() {
+        "project".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProjectOverride {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    groups: Option<Vec<String>>,
+    #[serde(default)]
+    enable_skills: Option<Vec<String>>,
+    #[serde(default)]
+    disable_skills: Option<Vec<String>>,
+    #[serde(default)]
+    sensitive: Option<bool>,
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let pat = pattern.trim().replace('\\', "/");
+    let pat = pat.trim_end_matches('/');
+    let txt = text.trim().replace('\\', "/");
+    let txt = txt.trim_end_matches('/');
+    glob_match_chars(
+        &pat.chars().collect::<Vec<_>>(),
+        &txt.chars().collect::<Vec<_>>(),
+    )
+}
+
+fn glob_match_chars(pat: &[char], txt: &[char]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    let mut star_cross_slash = false;
+
+    while ti < txt.len() {
+        if pi + 1 < pat.len() && pat[pi] == '*' && pat[pi + 1] == '*' {
+            pi += 2;
+            if pi < pat.len() && pat[pi] == '/' {
+                // Allow `**/` to match zero or more leading directory segments.
+                let after = &pat[pi + 1..];
+                if glob_match_chars(after, &txt[ti..]) {
+                    return true;
+                }
+                star_p = Some(pi + 1);
+                star_t = ti;
+                star_cross_slash = true;
+                pi += 1;
+                continue;
+            }
+            star_p = Some(pi);
+            star_t = ti;
+            star_cross_slash = true;
+            continue;
+        }
+        if pi < pat.len() && pat[pi] == '*' {
+            star_p = Some(pi + 1);
+            star_t = ti;
+            star_cross_slash = false;
+            pi += 1;
+            continue;
+        }
+        if pi < pat.len() && (pat[pi] == '?' && txt[ti] != '/' || pat[pi] == txt[ti]) {
+            pi += 1;
+            ti += 1;
+            continue;
+        }
+        if let Some(sp) = star_p
+            && (star_cross_slash || txt[star_t] != '/')
+        {
+            star_t += 1;
+            ti = star_t;
+            pi = sp;
+            continue;
+        }
+        return false;
+    }
+
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
 fn validate_id(id: &str) -> Result<(), VaultError> {
     if id.is_empty()
         || id.contains('/')
@@ -1330,5 +1757,190 @@ mod tests {
         enc.write_all(&tar_buf).unwrap();
         let bytes = enc.finish().unwrap();
         assert!(unpack_bundle_tar_gz(&bytes, &dir.path().join("out")).is_err());
+    }
+
+    #[test]
+    fn project_profile_crud_matching_and_override() {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::open_or_init(dir.path().join("vault")).unwrap();
+
+        let make_skill = |id: &str, delivery: SkillDelivery| ArtifactMeta {
+            id: id.to_owned(),
+            kind: ArtifactKind::Skill,
+            name: id.to_owned(),
+            description: format!("{id} desc"),
+            collection: "general".to_owned(),
+            tags: Vec::new(),
+            clients: None,
+            os: None,
+            delivery,
+            enabled: true,
+            visibility: Visibility::Private,
+            license: None,
+            origin: Origin::Local,
+            destination: None,
+            gate_scope: None,
+            legal_gate: false,
+            windows_source: None,
+            windows_launcher: None,
+            installed_key: None,
+            omp_group: None,
+            content_hash: String::new(),
+            revision: 1,
+            base_revision: 0,
+            updated_at: now_rfc3339(),
+            updated_by_machine: "test".to_owned(),
+        };
+        for id in ["alpha", "beta", "gamma"] {
+            let files = BTreeMap::from([(
+                "SKILL.md".to_owned(),
+                (
+                    format!("---\nname: {id}\ndescription: {id}\n---\n").into_bytes(),
+                    false,
+                ),
+            )]);
+            vault
+                .write_artifact_files(make_skill(id, SkillDelivery::OnDemand), &files, "add")
+                .unwrap();
+        }
+        vault
+            .upsert_group(
+                SkillGroup {
+                    id: "core".to_owned(),
+                    name: "Core".to_owned(),
+                    description: String::new(),
+                    enabled: true,
+                    members: vec!["alpha".to_owned(), "beta".to_owned()],
+                    updated_at: now_rfc3339(),
+                },
+                "add core",
+            )
+            .unwrap();
+
+        let proj_dir = dir.path().join("work/my-app");
+        fs::create_dir_all(&proj_dir).unwrap();
+        let profile = ProjectProfile {
+            id: "my-app".to_owned(),
+            name: "My App".to_owned(),
+            description: "demo".to_owned(),
+            path_patterns: vec!["**/work/my-app".to_owned()],
+            project_hashes: Vec::new(),
+            groups: vec!["core".to_owned()],
+            enable_skills: vec!["gamma".to_owned()],
+            disable_skills: vec!["beta".to_owned()],
+            sensitive: false,
+            enabled: true,
+            deleted: false,
+            updated_at: now_rfc3339(),
+        };
+        vault.upsert_project(profile, "add proj").unwrap();
+        assert_eq!(vault.list_projects().unwrap().len(), 1);
+
+        let matched = vault.match_project(&proj_dir).unwrap().unwrap();
+        assert_eq!(matched.id, "my-app");
+        let resolved: Vec<String> = vault
+            .resolve_project_skills(&matched)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(resolved, vec!["alpha".to_owned(), "gamma".to_owned()]);
+
+        fs::write(
+            proj_dir.join(".skill-meister.toml"),
+            "sensitive = true\ndisable_skills = [\"alpha\", \"beta\"]\n",
+        )
+        .unwrap();
+        let overridden = vault.match_project(&proj_dir).unwrap().unwrap();
+        assert!(overridden.sensitive);
+        let ov_resolved: Vec<String> = vault
+            .resolve_project_skills(&overridden)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ov_resolved, vec!["gamma".to_owned()]);
+
+        assert!(vault.delete_project("my-app", "del proj").unwrap());
+        assert!(vault.list_projects().unwrap().is_empty());
+        assert_eq!(
+            vault.list_all_projects_including_deleted().unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn update_skill_description_and_pinned_global_ids() {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::open_or_init(dir.path().join("vault")).unwrap();
+        vault.ensure_builtin_skill().unwrap();
+        let meta = ArtifactMeta {
+            id: "pinned-one".to_owned(),
+            kind: ArtifactKind::Skill,
+            name: "pinned-one".to_owned(),
+            description: "Old desc".to_owned(),
+            collection: "global".to_owned(),
+            tags: Vec::new(),
+            clients: None,
+            os: None,
+            delivery: SkillDelivery::Native,
+            enabled: true,
+            visibility: Visibility::Public,
+            license: None,
+            origin: Origin::Local,
+            destination: None,
+            gate_scope: None,
+            legal_gate: false,
+            windows_source: None,
+            windows_launcher: None,
+            installed_key: None,
+            omp_group: None,
+            content_hash: String::new(),
+            revision: 1,
+            base_revision: 0,
+            updated_at: now_rfc3339(),
+            updated_by_machine: "test".to_owned(),
+        };
+        let files = BTreeMap::from([(
+            "SKILL.md".to_owned(),
+            (
+                b"---\nname: pinned-one\ndescription: Old desc\ncustom_flag: keep\n---\n\n# Body\n"
+                    .to_vec(),
+                false,
+            ),
+        )]);
+        vault.write_artifact_files(meta, &files, "init").unwrap();
+        vault
+            .upsert_group(
+                SkillGroup {
+                    id: "global-pack".to_owned(),
+                    name: "Global Pack".to_owned(),
+                    description: String::new(),
+                    enabled: true,
+                    members: vec!["pinned-one".to_owned()],
+                    updated_at: now_rfc3339(),
+                },
+                "group",
+            )
+            .unwrap();
+        let jc = JudgeConfig {
+            pinned_global_groups: vec!["global-pack".to_owned()],
+            ..JudgeConfig::default()
+        };
+        vault.save_judge_config(jc, "pin global").unwrap();
+
+        let pinned = vault.pinned_global_skill_ids().unwrap();
+        assert!(pinned.contains(BUILTIN_SKILL_NAME));
+        assert!(pinned.contains("pinned-one"));
+
+        let updated = vault
+            .update_skill_description("pinned-one", "Concise desc", "test")
+            .unwrap();
+        assert_eq!(updated.description, "Concise desc");
+        let text = vault
+            .read_bundle_file(ArtifactKind::Skill, "pinned-one", "SKILL.md")
+            .unwrap();
+        assert!(text.contains("custom_flag: keep"));
+        assert!(text.contains("description: \"Concise desc\""));
     }
 }

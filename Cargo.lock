@@ -2045,6 +2045,7 @@ dependencies = [
  "serde_json",
  "sm-core",
  "sm-harnesses",
+ "sm-judge",
  "sm-mcp",
  "sm-store",
  "sm-sync",
@@ -2072,6 +2073,7 @@ dependencies = [
  "hex",
  "jiff",
  "serde",
+ "serde_json",
  "sha2",
  "sys-locale",
  "thiserror 2.0.21",
@@ -2099,6 +2101,24 @@ dependencies = [
  "thiserror 2.0.21",
  "uuid",
  "walkdir",
+]
+
+[[package]]
+name = "sm-judge"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sm-core",
+ "sm-store",
+ "sm-vault",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -2207,6 +2227,7 @@ dependencies = [
  "serde_json",
  "sm-core",
  "sm-harnesses",
+ "sm-judge",
  "sm-mcp",
  "sm-store",
  "sm-sync",

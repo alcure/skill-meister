@@ -8,7 +8,8 @@ use std::time::Duration;
 use reqwest::Client;
 use sm_core::AppConfig;
 use sm_core::model::{
-    ArtifactKind, ConflictKind, ConflictRecord, MachineInfo, OsTarget, now_rfc3339,
+    ArtifactKind, ConflictKind, ConflictRecord, DiscoveredModels, JudgeJob, JudgePlan, MachineInfo,
+    OsTarget, now_rfc3339,
 };
 use sm_harnesses::{detect_installed_harnesses, read_spool_batch, remove_spool_files};
 use sm_store::Store;
@@ -248,6 +249,100 @@ impl SyncClient {
         check_json(resp).await
     }
 
+    /// Claims the next pending Judge job from the remote server for execution on this machine.
+    ///
+    /// # Errors
+    /// Returns [`SyncError`] on transport or HTTP errors.
+    pub async fn claim_judge_job(&self, machine_name: &str) -> Result<Option<JudgeJob>, SyncError> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/judge/jobs/claim", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({ "machine_name": machine_name }))
+            .send()
+            .await?;
+        let val: serde_json::Value = check_json(resp).await?;
+        if val.get("job").is_none_or(serde_json::Value::is_null) {
+            return Ok(None);
+        }
+        let job: JudgeJob = serde_json::from_value(val["job"].clone())
+            .map_err(|e| SyncError::Config(format!("invalid claimed job: {e}")))?;
+        Ok(Some(job))
+    }
+
+    /// Reports completion of a claimed Judge job (optionally uploading the produced [`JudgePlan`]).
+    ///
+    /// # Errors
+    /// Returns [`SyncError`] on transport or HTTP errors.
+    pub async fn complete_judge_job(
+        &self,
+        job_id: &str,
+        plan: Option<&JudgePlan>,
+    ) -> Result<(), SyncError> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/v1/judge/jobs/{job_id}/complete",
+                self.base_url
+            ))
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({ "plan": plan }))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(SyncError::RemoteStatus {
+                status: resp.status().as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Reports failure of a claimed Judge job.
+    ///
+    /// # Errors
+    /// Returns [`SyncError`] on transport or HTTP errors.
+    pub async fn fail_judge_job(&self, job_id: &str, error: &str) -> Result<(), SyncError> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/judge/jobs/{job_id}/fail", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({ "error": error }))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(SyncError::RemoteStatus {
+                status: resp.status().as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Uploads discovered ACP or HTTP models to the remote server cache.
+    ///
+    /// # Errors
+    /// Returns [`SyncError`] on transport or HTTP errors.
+    pub async fn report_discovered_models(
+        &self,
+        entry: &DiscoveredModels,
+    ) -> Result<(), SyncError> {
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/judge/models/report", self.base_url))
+            .bearer_auth(&self.token)
+            .json(entry)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(SyncError::RemoteStatus {
+                status: resp.status().as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(())
+    }
+
     /// Fetches combined live status from the remote server with a short timeout
     /// so desktop tray/bar widgets never stall when offline.
     ///
@@ -453,6 +548,8 @@ pub async fn sync_vault_with_server(
                     legal_gate_components: Vec::new(),
                     machine_name: cfg.machine_name.clone(),
                     groups: Vec::new(),
+                    projects: Vec::new(),
+                    judge: None,
                 })
                 .await?;
             report.pushed += push_resp.applied;
@@ -466,6 +563,8 @@ pub async fn sync_vault_with_server(
         || !local_manifest.tombstones.is_empty()
         || !local_manifest.legal_gate_components.is_empty()
         || !local_manifest.groups.is_empty()
+        || !local_manifest.projects.is_empty()
+        || local_manifest.judge.is_some()
     {
         let push_resp = client
             .push(&PushRequest {
@@ -474,6 +573,8 @@ pub async fn sync_vault_with_server(
                 legal_gate_components: local_manifest.legal_gate_components.clone(),
                 machine_name: cfg.machine_name.clone(),
                 groups: local_manifest.groups.clone(),
+                projects: local_manifest.projects.clone(),
+                judge: local_manifest.judge.clone(),
             })
             .await?;
         report.pushed += push_resp.applied;
@@ -533,6 +634,38 @@ pub async fn sync_vault_with_server(
         }
         if changed {
             lm.groups.sort_by(|a, b| a.id.cmp(&b.id));
+            vault.save_manifest(&lm)?;
+        }
+    }
+
+    if !remote_manifest.projects.is_empty() {
+        let mut lm = vault.load_manifest()?;
+        let mut changed = false;
+        for rp in &remote_manifest.projects {
+            match lm.projects.iter_mut().find(|p| p.id == rp.id) {
+                Some(cur) if rp.updated_at > cur.updated_at => {
+                    *cur = rp.clone();
+                    changed = true;
+                }
+                None => {
+                    lm.projects.push(rp.clone());
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            lm.projects.sort_by(|a, b| a.id.cmp(&b.id));
+            vault.save_manifest(&lm)?;
+        }
+    }
+
+    if let Some(ref rj) = remote_manifest.judge
+        && !rj.updated_at.is_empty()
+    {
+        let mut lm = vault.load_manifest()?;
+        if rj.updated_at > lm.judge.updated_at {
+            lm.judge = rj.clone();
             vault.save_manifest(&lm)?;
         }
     }

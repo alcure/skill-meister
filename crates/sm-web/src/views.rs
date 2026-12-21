@@ -3,7 +3,8 @@
 use pulldown_cmark::{Options, Parser, html};
 use sm_core::i18n::{I18n, Lang};
 use sm_core::model::{
-    ArtifactKind, ConflictRecord, HarnessId, MachineInfo, RecommendationAction, SkillDelivery,
+    ArtifactKind, ConflictRecord, DiscoveredModels, HarnessId, JudgeBackend, JudgeConfig, JudgeJob,
+    JudgePlan, MachineInfo, ProjectProfile, PromptJudgeMode, RecommendationAction, SkillDelivery,
     SkillGroup, SkillRecommendation,
 };
 use sm_store::{
@@ -97,6 +98,8 @@ pub fn layout(i18n: &I18n, active: &str, title: &str, body: &str) -> String {
         ("/catalog", "catalog", i18n.t("nav-catalog")),
         ("/advisor", "advisor", i18n.t("nav-advisor")),
         ("/groups", "groups", i18n.t("nav-groups")),
+        ("/projects", "projects", i18n.t("nav-projects")),
+        ("/judge", "judge", i18n.t("nav-judge")),
         ("/import", "import", i18n.t("nav-import")),
         ("/conflicts", "conflicts", i18n.t("nav-conflicts")),
         ("/machines", "machines", i18n.t("nav-machines")),
@@ -1195,6 +1198,607 @@ pub fn editor_page(
         },
     );
     layout(i18n, "catalog", &row.meta.id, &body)
+}
+
+/// Per-project skill activation profiles view.
+#[must_use]
+pub fn projects_page(
+    i18n: &I18n,
+    projects: &[ProjectProfile],
+    groups: &[SkillGroup],
+    notice: Option<&str>,
+) -> String {
+    let lang = i18n.lang();
+    let notice_html = notice
+        .map(|n| format!("<div class=\"notice\">{}</div>", esc(n)))
+        .unwrap_or_default();
+
+    let group_checks = groups
+        .iter()
+        .map(|g| {
+            format!(
+                "<label><input type=\"checkbox\" name=\"groups\" value=\"{}\"> {} ({})</label>",
+                esc(&g.id),
+                esc(&g.name),
+                g.members.len()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("");
+
+    let rows = if projects.is_empty() {
+        format!(
+            "<tr><td colspan=\"6\" class=\"muted\">{}</td></tr>",
+            tr(
+                lang,
+                "No project profiles configured yet. Add one below or run skill-meister project auto inside a repository.",
+                "Nenhum perfil de projeto configurado ainda. Crie um abaixo ou execute skill-meister project auto dentro de um repositório."
+            )
+        )
+    } else {
+        projects
+            .iter()
+            .map(|p| {
+                let badge = if p.sensitive {
+                    format!(
+                        " <span class=\"badge badge-sensitive\">{}</span>",
+                        esc(&i18n.t("label-sensitive"))
+                    )
+                } else {
+                    String::new()
+                };
+                let groups_txt = if p.groups.is_empty() {
+                    "-".to_owned()
+                } else {
+                    p.groups.join(", ")
+                };
+                let patterns_txt = if p.path_patterns.is_empty() {
+                    format!("{} hash(es)", p.project_hashes.len())
+                } else {
+                    p.path_patterns.join(", ")
+                };
+                let extras = format!(
+                    "+{} / -{}",
+                    p.enable_skills.len(),
+                    p.disable_skills.len()
+                );
+                format!(
+                    "<tr><td><strong>{}</strong>{badge}<div class=\"muted\">{}</div></td><td><code>{}</code></td><td>{}</td><td>{}</td><td class=\"muted\">{}</td><td><form class=\"inline-form\" method=\"post\" action=\"/projects/{}/delete\"><button class=\"btn btn-danger btn-sm\" type=\"submit\">{}</button></form></td></tr>",
+                    esc(&p.name),
+                    esc(&p.id),
+                    esc(&patterns_txt),
+                    esc(&groups_txt),
+                    esc(&extras),
+                    esc(&short_ts(&p.updated_at)),
+                    esc(&p.id),
+                    esc(&i18n.t("btn-delete-project")),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    };
+
+    let body = format!(
+        r#"<div class="page-head">
+  <div>
+    <h1>{}</h1>
+    <p>{}</p>
+  </div>
+</div>
+{notice_html}
+<div class="table-wrap mb-16">
+  <table>
+    <thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead>
+    <tbody>{rows}</tbody>
+  </table>
+</div>
+<div class="panel">
+  <h2>{}</h2>
+  <form method="post" action="/projects/save">
+    <div class="field-grid">
+      <div><label class="field-label">{}</label><input type="text" name="id" required placeholder="my-rust-app"></div>
+      <div><label class="field-label">{}</label><input type="text" name="name" required placeholder="My Rust App"></div>
+      <div><label class="field-label">{}</label><input type="text" name="path_patterns" placeholder="**/my-rust-app"></div>
+    </div>
+    <label class="field-label">{}</label>
+    <input type="text" name="description" class="mb-12" placeholder="{}">
+    <div class="field-grid">
+      <div><label class="field-label">{}</label><input type="text" name="enable_skills" placeholder="skill-a, skill-b"></div>
+      <div><label class="field-label">{}</label><input type="text" name="disable_skills" placeholder="skill-c"></div>
+    </div>
+    <div class="mb-12">
+      <div class="field-label">{}</div>
+      <div class="checks">{}</div>
+    </div>
+    <div class="mb-12">
+      <label class="check-inline"><input type="checkbox" name="sensitive" value="true"> {}</label>
+    </div>
+    <button class="btn btn-primary" type="submit">{}</button>
+  </form>
+</div>"#,
+        esc(&i18n.t("section-projects")),
+        tr(
+            lang,
+            "Activate domain skills per repository without modifying git status. Entries are hidden via .git/info/exclude.",
+            "Ative skills por repositório sem sujar o git status. Os links locais ficam ocultos via .git/info/exclude."
+        ),
+        tr(lang, "Project", "Projeto"),
+        tr(lang, "Patterns / hashes", "Padrões / hashes"),
+        esc(&i18n.t("nav-groups")),
+        tr(lang, "Overrides", "Ajustes"),
+        tr(lang, "Updated", "Atualizado"),
+        tr(lang, "Action", "Ação"),
+        tr(
+            lang,
+            "Create or update project profile",
+            "Criar ou atualizar perfil de projeto"
+        ),
+        tr(lang, "Slug ID", "ID (slug)"),
+        tr(lang, "Display name", "Nome"),
+        tr(
+            lang,
+            "Path patterns (comma-separated)",
+            "Padrões de pasta (vírgula)"
+        ),
+        tr(lang, "Description", "Descrição"),
+        tr(
+            lang,
+            "Short stack or domain summary",
+            "Resumo curto da stack ou domínio"
+        ),
+        tr(
+            lang,
+            "Extra skills to enable (comma-separated)",
+            "Skills extras para ativar (vírgula)"
+        ),
+        tr(
+            lang,
+            "Skills to exclude (comma-separated)",
+            "Skills para excluir (vírgula)"
+        ),
+        esc(&i18n.t("nav-groups")),
+        if group_checks.is_empty() {
+            format!(
+                "<span class=\"muted\">{}</span>",
+                esc(&i18n.t("label-none"))
+            )
+        } else {
+            group_checks
+        },
+        tr(
+            lang,
+            "Sensitive workspace (block external LLM prompt escalation)",
+            "Workspace sensível (bloquear envio externo de prompt para LLM)"
+        ),
+        esc(&i18n.t("btn-save-project")),
+    );
+    layout(i18n, "projects", &i18n.t("nav-projects"), &body)
+}
+
+/// Hybrid ACP/HTTP Judge configuration, daemon job queue, and reviewable plans view.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn judge_page(
+    i18n: &I18n,
+    cfg: &JudgeConfig,
+    has_key: bool,
+    groups: &[SkillGroup],
+    discovered_models: &[DiscoveredModels],
+    jobs: &[JudgeJob],
+    plans: &[JudgePlan],
+    notice: Option<&str>,
+) -> String {
+    let lang = i18n.lang();
+    let notice_html = notice
+        .map(|n| format!("<div class=\"notice\">{}</div>", esc(n)))
+        .unwrap_or_default();
+
+    let mut all_models = Vec::new();
+    for entry in discovered_models {
+        for m in &entry.models {
+            if !all_models.iter().any(|x| x == m) {
+                all_models.push(m.clone());
+            }
+        }
+    }
+    let datalist_opts = all_models
+        .iter()
+        .map(|m| format!("<option value=\"{}\"></option>", esc(m)))
+        .collect::<Vec<_>>()
+        .join("");
+
+    let sel = |cond: bool| if cond { " selected" } else { "" };
+    let chk = |cond: bool| if cond { " checked" } else { "" };
+
+    let pinned_group_checks = groups
+        .iter()
+        .map(|g| {
+            let checked = cfg.pinned_global_groups.iter().any(|p| p == &g.id);
+            format!(
+                "<label><input type=\"checkbox\" name=\"pinned_global_groups\" value=\"{}\"{}> {} ({})</label>",
+                esc(&g.id),
+                chk(checked),
+                esc(&g.name),
+                g.members.len()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("");
+
+    let key_badge = if has_key {
+        format!(
+            "<span class=\"badge badge-pinned\">{}</span>",
+            esc(&i18n.t("label-configured"))
+        )
+    } else {
+        format!(
+            "<span class=\"badge\">{}</span>",
+            esc(&i18n.t("label-not-set"))
+        )
+    };
+
+    let jobs_html = if jobs.is_empty() {
+        format!(
+            "<div class=\"panel muted\">{}</div>",
+            tr(
+                lang,
+                "No judge jobs queued yet.",
+                "Nenhuma tarefa do juiz na fila ainda."
+            )
+        )
+    } else {
+        let rows = jobs
+            .iter()
+            .take(8)
+            .map(|j| {
+                let st_cls = match j.status.as_str() {
+                    "completed" => "state-active",
+                    "failed" => "state-danger",
+                    "claimed" => "state-ondemand",
+                    _ => "state-warn",
+                };
+                let by = j.claimed_by.as_deref().unwrap_or("-");
+                let err = j
+                    .error
+                    .as_deref()
+                    .map(|e| format!(" <span class=\"muted\">({})</span>", esc(e)))
+                    .unwrap_or_default();
+                format!(
+                    "<div class=\"job-row\"><div><span class=\"state-dot {st_cls}\">{}</span> <strong>{}</strong>{err}</div><div class=\"muted\">{} · {}</div></div>",
+                    esc(&j.status),
+                    esc(&j.job_type),
+                    esc(by),
+                    esc(&short_ts(&j.updated_at)),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        format!("<div class=\"job-strip\">{rows}</div>")
+    };
+
+    let plans_html = if plans.is_empty() {
+        format!(
+            "<div class=\"panel muted\">{}</div>",
+            tr(
+                lang,
+                "No reviewable plans yet. Click Run curate now to analyze your catalog.",
+                "Nenhum plano para revisão ainda. Clique em Curar agora para analisar seu catálogo."
+            )
+        )
+    } else {
+        plans
+            .iter()
+            .map(|p| {
+                let st_cls = match p.status.as_str() {
+                    "applied" => "badge-pinned",
+                    "dismissed" => "badge-danger",
+                    _ => "badge",
+                };
+                let action_rows = p
+                    .actions
+                    .iter()
+                    .map(|a| {
+                        let applied_tag = if a.applied {
+                            format!(
+                                " <span class=\"badge badge-pinned\">{}</span>",
+                                tr(lang, "Applied", "Aplicado")
+                            )
+                        } else {
+                            String::new()
+                        };
+                        let box_html = if a.applied || p.status == "dismissed" {
+                            "<input type=\"checkbox\" disabled>".to_owned()
+                        } else {
+                            format!(
+                                "<input type=\"checkbox\" name=\"action_idx\" value=\"{}\"{}>",
+                                a.index,
+                                chk(a.selected)
+                            )
+                        };
+                        format!(
+                            "<div class=\"plan-action-row\">{box_html}<div><div class=\"plan-action-meta\"><span class=\"badge\">{}</span><strong>{}</strong><code>{}</code>{applied_tag}</div><div class=\"muted\">{}</div></div></div>",
+                            esc(a.kind.as_str()),
+                            esc(&a.summary),
+                            esc(&a.target_id),
+                            esc(&a.reason),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("");
+                let apply_btn = if p.status == "pending_review" || p.status == "partially_applied" {
+                    format!(
+                        "<button class=\"btn btn-primary btn-sm\" type=\"submit\" form=\"plan-apply-{}\">{}</button>",
+                        esc(&p.id),
+                        esc(&i18n.t("btn-apply-selected"))
+                    )
+                } else {
+                    String::new()
+                };
+                let dismiss_btn = if p.status == "pending_review" {
+                    format!(
+                        "<form class=\"inline-form\" method=\"post\" action=\"/judge/plans/{}/dismiss\"><button class=\"btn btn-danger btn-sm\" type=\"submit\">{}</button></form>",
+                        esc(&p.id),
+                        esc(&i18n.t("btn-dismiss"))
+                    )
+                } else {
+                    String::new()
+                };
+                let rollback_btn = if p.applied_at.is_some() && p.git_commit_before.is_some() {
+                    format!(
+                        "<form class=\"inline-form\" method=\"post\" action=\"/judge/plans/{}/rollback\"><button class=\"btn btn-sm\" type=\"submit\">{}</button></form>",
+                        esc(&p.id),
+                        esc(&i18n.t("btn-rollback"))
+                    )
+                } else {
+                    String::new()
+                };
+                format!(
+                    r#"<div class="plan-card">
+  <div class="plan-head">
+    <div>
+      <h3>{}</h3>
+      <div class="muted">{} · {} · {} · {}</div>
+    </div>
+    <span class="badge {st_cls}">{}</span>
+  </div>
+  <form id="plan-apply-{}" method="post" action="/judge/plans/{}/apply">
+    {action_rows}
+  </form>
+  <div class="plan-foot">{apply_btn}{dismiss_btn}{rollback_btn}</div>
+</div>"#,
+                    esc(&p.summary),
+                    esc(&p.scope),
+                    esc(&p.backend_used),
+                    esc(if p.model_used.is_empty() {
+                        "local"
+                    } else {
+                        &p.model_used
+                    }),
+                    esc(&short_ts(&p.created_at)),
+                    esc(&p.status),
+                    esc(&p.id),
+                    esc(&p.id),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    };
+
+    let model_cache_summary = if discovered_models.is_empty() {
+        tr(
+            lang,
+            "No cached model list yet. Click Refresh models to discover from ACP or HTTP.",
+            "Nenhuma lista de modelos em cache ainda. Clique em Atualizar modelos para descobrir via ACP ou HTTP.",
+        )
+        .to_owned()
+    } else {
+        discovered_models
+            .iter()
+            .map(|d| {
+                format!(
+                    "{} ({}): {} {}",
+                    d.harness,
+                    d.machine_name,
+                    d.models.len(),
+                    tr(lang, "models", "modelos")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+
+    let body = format!(
+        r#"<div class="page-head">
+  <div>
+    <h1>{}</h1>
+    <p>{}</p>
+  </div>
+  <div class="row-actions">
+    <form class="inline-form" method="post" action="/judge/run/models"><button class="btn" type="submit">{}</button></form>
+    <form class="inline-form" method="post" action="/judge/run/curate"><button class="btn btn-primary" type="submit">{}</button></form>
+  </div>
+</div>
+{notice_html}
+<datalist id="sm-judge-models">{datalist_opts}</datalist>
+<section class="split-grid">
+  <div class="panel">
+    <h2>{}</h2>
+    <form method="post" action="/judge/config">
+      <div class="field-grid">
+        <div>
+          <label class="field-label">{}</label>
+          <select name="backend">
+            <option value="acp"{}>{}</option>
+            <option value="http"{}>{}</option>
+            <option value="disabled"{}>{}</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label">{}</label>
+          <input type="text" name="acp_harness" value="{}" placeholder="omp">
+        </div>
+        <div>
+          <label class="field-label">{}</label>
+          <input type="text" name="acp_args" value="{}" placeholder="--mode=acp, --no-tools">
+        </div>
+      </div>
+      <div class="field-grid">
+        <div>
+          <label class="field-label">{}</label>
+          <input type="text" name="http_base_url" value="{}">
+        </div>
+        <div>
+          <label class="field-label">{}</label>
+          <input type="text" name="model" list="sm-judge-models" value="{}" placeholder="provider/model-id">
+        </div>
+      </div>
+      <label class="field-label">{}</label>
+      <input type="text" name="fallback_models" value="{}" class="mb-12" placeholder="fallback-1, fallback-2">
+      <div class="field-grid">
+        <div>
+          <label class="field-label">{}</label>
+          <select name="prompt_mode">
+            <option value="fast_only"{}>{}</option>
+            <option value="hybrid"{}>{}</option>
+            <option value="off"{}>{}</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label">{}</label>
+          <input type="text" name="max_prompt_suggestions" value="{}">
+        </div>
+        <div>
+          <label class="field-label">{}</label>
+          <input type="text" name="hybrid_timeout_ms" value="{}">
+        </div>
+      </div>
+      <div class="mb-12">
+        <div class="field-label">{}</div>
+        <div class="checks">{}</div>
+      </div>
+      <label class="field-label">{}</label>
+      <input type="text" name="pinned_global_skills" value="{}" class="mb-12" placeholder="skill-1, skill-2">
+      <div class="checks mb-12">
+        <label><input type="checkbox" name="auto_detect_projects" value="true"{}> {}</label>
+        <label><input type="checkbox" name="allow_description_edits" value="true"{}> {}</label>
+      </div>
+      <p class="muted">{}</p>
+      <button class="btn btn-primary" type="submit">{}</button>
+    </form>
+  </div>
+  <div>
+    <div class="panel mb-16">
+      <div class="editor-toolbar">
+        <h2>{}</h2>
+        {key_badge}
+      </div>
+      <p class="muted">{}</p>
+      <form method="post" action="/judge/api-key">
+        <label class="field-label">{}</label>
+        <input type="password" name="api_key" autocomplete="off" class="mb-12" placeholder="sk-...">
+        <button class="btn" type="submit">{}</button>
+      </form>
+    </div>
+    <h2 class="mt-24">{}</h2>
+    {jobs_html}
+  </div>
+</section>
+<h2 class="mt-24">{}</h2>
+{plans_html}"#,
+        esc(&i18n.t("nav-judge")),
+        tr(
+            lang,
+            "Configure ACP or HTTP curation, pin global groups, and review proposed skill optimizations before applying.",
+            "Configure curadoria via ACP ou HTTP, fixe grupos globais e revise cada otimização proposta antes de aplicar."
+        ),
+        esc(&i18n.t("btn-discover-models")),
+        esc(&i18n.t("btn-run-curate")),
+        esc(&i18n.t("section-judge-config")),
+        tr(lang, "Backend", "Backend"),
+        sel(cfg.backend == JudgeBackend::Acp),
+        tr(lang, "ACP (local harness)", "ACP (harness local)"),
+        sel(cfg.backend == JudgeBackend::Http),
+        tr(
+            lang,
+            "HTTP (OpenAI-compatible API)",
+            "HTTP (API compatível OpenAI)"
+        ),
+        sel(cfg.backend == JudgeBackend::Disabled),
+        tr(lang, "Disabled", "Desativado"),
+        tr(lang, "ACP harness", "Harness ACP"),
+        esc(&cfg.acp_harness),
+        tr(lang, "ACP args (optional CSV)", "Args ACP (CSV opcional)"),
+        esc(&cfg.acp_args.join(", ")),
+        tr(lang, "HTTP base URL", "URL base HTTP"),
+        esc(&cfg.http_base_url),
+        tr(lang, "Primary model", "Modelo principal"),
+        esc(&cfg.model),
+        tr(
+            lang,
+            "Fallback models (comma-separated)",
+            "Modelos de fallback (vírgula)"
+        ),
+        esc(&cfg.fallback_models.join(", ")),
+        tr(lang, "Prompt router mode", "Modo no prompt"),
+        sel(cfg.prompt_mode == PromptJudgeMode::FastOnly),
+        tr(
+            lang,
+            "Fast only (BM25, 0 tokens)",
+            "Somente rápido (BM25, 0 tokens)"
+        ),
+        sel(cfg.prompt_mode == PromptJudgeMode::Hybrid),
+        tr(lang, "Hybrid (BM25 + LLM)", "Híbrido (BM25 + LLM)"),
+        sel(cfg.prompt_mode == PromptJudgeMode::Off),
+        tr(lang, "Off", "Desligado"),
+        tr(lang, "Max suggestions", "Máx. sugestões"),
+        cfg.max_prompt_suggestions,
+        tr(lang, "Hybrid timeout (ms)", "Timeout híbrido (ms)"),
+        cfg.hybrid_timeout_ms,
+        tr(
+            lang,
+            "Pinned global groups (never demoted)",
+            "Grupos globais fixos (protegidos)"
+        ),
+        if pinned_group_checks.is_empty() {
+            format!(
+                "<span class=\"muted\">{}</span>",
+                esc(&i18n.t("label-none"))
+            )
+        } else {
+            pinned_group_checks
+        },
+        tr(
+            lang,
+            "Pinned global skills (comma-separated)",
+            "Skills globais fixas (vírgula)"
+        ),
+        esc(&cfg.pinned_global_skills.join(", ")),
+        chk(cfg.auto_detect_projects),
+        tr(
+            lang,
+            "Auto-detect new project stacks",
+            "Detectar stack de projetos"
+        ),
+        chk(cfg.allow_description_edits),
+        tr(
+            lang,
+            "Allow description edits",
+            "Permitir ajuste de descrição"
+        ),
+        esc(&model_cache_summary),
+        esc(&i18n.t("btn-save-config")),
+        tr(lang, "HTTP API key", "Chave API HTTP"),
+        tr(
+            lang,
+            "Stored locally with 0600 permissions. Never displayed back in the UI.",
+            "Salva localmente com permissão 0600. Nunca é exibida novamente na interface."
+        ),
+        tr(lang, "New API key", "Nova chave API"),
+        esc(&i18n.t("btn-save-key")),
+        esc(&i18n.t("section-judge-jobs")),
+        esc(&i18n.t("section-judge-plans")),
+    );
+    layout(i18n, "judge", &i18n.t("nav-judge"), &body)
 }
 
 /// Import from GitHub & create new artifact page.

@@ -19,6 +19,7 @@ rustls.workspace = true
 serde_json.workspace = true
 sm-core.workspace = true
 sm-harnesses.workspace = true
+sm-judge.workspace = true
 sm-mcp.workspace = true
 sm-store.workspace = true
 sm-sync.workspace = true

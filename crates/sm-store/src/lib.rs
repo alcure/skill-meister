@@ -6,5 +6,5 @@ pub mod store;
 pub use error::StoreError;
 pub use store::{
     ApiTokenInfo, ArtifactFilter, ArtifactRow, DashboardStats, ExperimentSummary, HarnessBudgetRow,
-    OutcomeSkillSummary, OutcomeSummary, SkillUsageSummary, Store, UsageByHarnessRow,
+    OutcomeSkillSummary, OutcomeSummary, PromptMatch, SkillUsageSummary, Store, UsageByHarnessRow,
 };
