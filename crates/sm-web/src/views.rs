@@ -194,7 +194,8 @@ pub fn login_page(i18n: &I18n, error: Option<&str>) -> String {
       <form method="post" action="/login">
         <label class="field-label" for="token">{}</label>
         <input id="token" name="token" type="password" autocomplete="current-password" required autofocus class="mb-12">
-        <button class="btn btn-primary" type="submit">{}</button>
+        <label class="check-inline mb-12"><input type="checkbox" name="remember" value="true" checked> {}</label>
+        <div><button class="btn btn-primary" type="submit">{}</button></div>
       </form>
     </div>
   </main>
@@ -208,6 +209,11 @@ pub fn login_page(i18n: &I18n, error: Option<&str>) -> String {
         esc(&i18n.t("label-login-title")),
         esc(&i18n.t("label-login-hint")),
         esc(&i18n.t("label-token")),
+        tr(
+            i18n.lang(),
+            "Keep me signed in on this device (1 year)",
+            "Manter conectado neste dispositivo (1 ano)"
+        ),
         esc(&i18n.t("label-sign-in")),
     )
 }

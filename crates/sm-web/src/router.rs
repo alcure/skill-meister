@@ -300,6 +300,28 @@ async fn login_get(State(state): State<AppState>, headers: HeaderMap) -> Respons
 #[derive(Deserialize)]
 struct LoginForm {
     token: String,
+    #[serde(default)]
+    remember: Option<String>,
+}
+
+fn is_https_request(headers: &HeaderMap) -> bool {
+    if headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("https"))
+    {
+        return true;
+    }
+    for key in [header::ORIGIN, header::REFERER] {
+        if headers
+            .get(key)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("https://"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 async fn login_post(
@@ -310,8 +332,18 @@ async fn login_post(
     let i18n = i18n_for(&state, &headers);
     match state.store.verify_token(&form.token) {
         Ok(Some(_)) => {
+            let remember = form
+                .remember
+                .as_deref()
+                .is_some_and(|v| v == "true" || v == "on" || v == "1");
+            let max_age = if remember { "; Max-Age=31536000" } else { "" };
+            let secure = if is_https_request(&headers) {
+                "; Secure"
+            } else {
+                ""
+            };
             let cookie = format!(
-                "{SESSION_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax",
+                "{SESSION_COOKIE}={}; Path=/{max_age}; HttpOnly; SameSite=Lax{secure}",
                 form.token.trim()
             );
             let mut resp = Redirect::to("/").into_response();
@@ -336,7 +368,10 @@ async fn logout_post() -> Response {
 async fn set_lang(Path(code): Path<String>, headers: HeaderMap) -> Response {
     let lang = Lang::from_tag(&code);
     let mut resp = Redirect::to(&safe_relative_referer(&headers)).into_response();
-    let cookie = format!("{LANG_COOKIE}={}; Path=/; SameSite=Lax", lang.code());
+    let cookie = format!(
+        "{LANG_COOKIE}={}; Path=/; Max-Age=31536000; SameSite=Lax",
+        lang.code()
+    );
     if let Ok(val) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, val);
     }
@@ -2150,5 +2185,29 @@ mod tests {
                 assert_eq!(resp.status(), StatusCode::OK, "route {uri} ({lang_hdr})");
             }
         }
+
+        // Persistent cookie when remember=true (with Secure on HTTPS).
+        let login_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/login")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header("x-forwarded-proto", "https")
+                    .body(Body::from(format!("token={token}&remember=true")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), StatusCode::SEE_OTHER);
+        let set_cookie = login_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(set_cookie.contains("Max-Age=31536000"));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("Secure"));
     }
 }
