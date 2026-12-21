@@ -1,0 +1,23 @@
+{
+  "title": "Skill Meister",
+  "tooltip": "Skill Meister: %1 skills ativas, ~%2 tokens no prompt",
+  "badge.remote": "VPS · %1",
+  "badge.local": "Local",
+  "badge.syncing": "Sincronizando...",
+  "kpi.active": "Ativas",
+  "kpi.prompt": "Prompt",
+  "kpi.saved": "Economia",
+  "section.top": "Mais usadas",
+  "section.groups": "Grupos",
+  "section.advisor": "Consultor",
+  "advisor.summary": "%1 sugestão(ões), ~%2 tok recuperáveis",
+  "advisor.healthy": "Todas as skills ativas estão saudáveis",
+  "empty.usage": "Nenhum uso registrado ainda",
+  "events.line": "%1 eventos de uso",
+  "action.web": "Web UI",
+  "action.tui": "Terminal (TUI)",
+  "action.advisor": "Consultor",
+  "action.groups": "Grupos",
+  "action.sync": "Sincronizar",
+  "action.refresh": "Atualizar"
+}

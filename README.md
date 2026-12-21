@@ -13,12 +13,20 @@ Cross-platform (Linux, macOS, Windows), single-binary Rust catalog, bidirectiona
 
 ## Quick Start
 
+Choose **Full** (CLI + TUI + Daemon + App Icon + Menu/Top Bar Widget + 1-click Web Frontend) or **Terminal only** during install:
+
 ```bash
-cargo build --release --bin skill-meister
-./target/release/skill-meister init
-./target/release/skill-meister apply --dry-run
-./target/release/skill-meister hooks install --dry-run
-./target/release/skill-meister tui
+# Linux / macOS (interactive prompt, or pass --profile full|terminal)
+./scripts/install.sh
+./scripts/install.sh --profile full --enable-mcp
+
+# Windows (PowerShell)
+.\scripts\install.ps1 -Profile full -EnableMcp
+
+# Direct CLI commands
+skill-meister tui              # interactive terminal UI
+skill-meister open             # open remote VPS Web UI (or local server)
+skill-meister status --json    # compact live usage snapshot for bar widgets
 ```
 
 See [README.pt-BR.md](README.pt-BR.md) and [docs/DEPLOY.md](docs/DEPLOY.md).

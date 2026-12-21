@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "id": "alcure.skill-meister",
+  "name": "Skill Meister",
+  "version": "0.1.0",
+  "author": "Alcure",
+  "license": "MIT OR Apache-2.0",
+  "description": "Cross-harness skill usage monitor, prompt token budget, groups, advisor, and 1-click Web UI/TUI launcher.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Skill Meister",
+    "description": "Shows active skill count and prompt token budget, with a menu for top skills, groups, advisor, sync, Web UI, and TUI.",
+    "category": "AI",
+    "aliases": [
+      "skills",
+      "skill-meister"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "centerEnd",
+    "defaults": {
+      "refreshIntervalSec": 120,
+      "showTokens": true
+    },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Refresh interval (seconds)",
+        "min": 30,
+        "max": 3600,
+        "step": 30,
+        "defaultValue": 120
+      },
+      {
+        "key": "showTokens",
+        "type": "boolean",
+        "label": "Show prompt token budget",
+        "description": "Display the estimated active prompt token count beside the active skill count in the bar.",
+        "defaultValue": true
+      }
+    ]
+  }
+}

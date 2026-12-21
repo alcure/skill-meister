@@ -12,7 +12,7 @@ use sm_store::{
 };
 use sm_vault::GitRevision;
 
-const BRAND_SVG: &str = r#"<svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="2" fill="currentColor"/><rect x="13" y="3" width="8" height="8" rx="2" fill="currentColor" opacity="0.45"/><rect x="3" y="13" width="8" height="8" rx="2" fill="currentColor" opacity="0.45"/><rect x="13" y="13" width="8" height="8" rx="2" fill="currentColor"/></svg>"#;
+const BRAND_ICON_IMG: &str = r#"<img src="/static/icon.png" alt="" width="24" height="24" style="border-radius:6px;display:block">"#;
 
 const fn tr<'a>(lang: Lang, en: &'a str, pt: &'a str) -> &'a str {
     match lang {
@@ -121,12 +121,14 @@ pub fn layout(i18n: &I18n, active: &str, title: &str, body: &str) -> String {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>{} | {}</title>
+  <link rel="icon" type="image/png" href="/static/icon.png">
+  <link rel="apple-touch-icon" href="/static/icon.png">
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <a class="brand" href="/">{BRAND_SVG}<span>{}</span></a>
+      <a class="brand" href="/">{BRAND_ICON_IMG}<span>{}</span></a>
       <nav class="nav" aria-label="Primary">{nav}</nav>
       <div class="nav-tools">
         <button id="sm-theme-toggle" class="btn btn-ghost btn-sm" type="button" title="{}">{}</button>
@@ -164,12 +166,14 @@ pub fn login_page(i18n: &I18n, error: Option<&str>) -> String {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>{} | {}</title>
+  <link rel="icon" type="image/png" href="/static/icon.png">
+  <link rel="apple-touch-icon" href="/static/icon.png">
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
   <main class="login-shell">
     <div class="panel">
-      <div class="brand mb-12">{BRAND_SVG}<span>{}</span></div>
+      <div class="brand mb-12">{BRAND_ICON_IMG}<span>{}</span></div>
       <h1>{}</h1>
       <p class="muted mt-16">{}</p>
       {err_html}

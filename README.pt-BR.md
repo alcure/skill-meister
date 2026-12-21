@@ -11,14 +11,22 @@ Catálogo multiplataforma (Linux, macOS, Windows) em binário único Rust com si
 - **Web UI e editor embutidos (sem Node/npm)**: edite bundles completos com preview ao vivo, histórico Git interno, rollback, importação do GitHub e resolução de conflitos/drift.
 - **Bilíngue (PT-BR / EN)**: detectado pelo idioma do sistema ou `Accept-Language`, ajustável com `--lang`.
 
-## Uso rápido
+## Instalação e uso rápido
+
+Na instalação você escolhe entre **Completa** (CLI + TUI + Daemon + Ícone + Menu/Barra superior + acesso rápido ao Frontend Web) ou **Somente terminal**:
 
 ```bash
-cargo build --release --bin skill-meister
-./target/release/skill-meister init
-./target/release/skill-meister apply --dry-run
-./target/release/skill-meister hooks install --dry-run
-./target/release/skill-meister tui
+# Linux / macOS (menu interativo, ou passe --profile full|terminal)
+./scripts/install.sh
+./scripts/install.sh --profile full --enable-mcp
+
+# Windows (PowerShell)
+.\scripts\install.ps1 -Profile full -EnableMcp
+
+# Comandos principais
+skill-meister tui              # interface interativa de terminal
+skill-meister open             # abre o Frontend Web (VPS ou servidor local)
+skill-meister status --json    # resumo compacto de uso ao vivo para barra/menu
 ```
 
 Veja também [docs/DEPLOY.md](docs/DEPLOY.md).

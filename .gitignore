@@ -13,3 +13,4 @@ auth-token
 *.sqlite-wal
 *.db
 .env
+__pycache__/

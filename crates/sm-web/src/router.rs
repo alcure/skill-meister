@@ -28,6 +28,7 @@ use crate::views;
 
 const STYLE_CSS: &str = include_str!("../assets/style.css");
 const EDITOR_JS: &str = include_str!("../assets/editor.js");
+const ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/skill-meister-128.png");
 const SESSION_COOKIE: &str = "sm_session";
 const LANG_COOKIE: &str = "sm_lang";
 
@@ -60,6 +61,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/static/style.css", get(serve_css))
         .route("/static/editor.js", get(serve_js))
+        .route("/static/icon.png", get(serve_icon_png))
         .route("/login", get(login_get).post(login_post))
         .route("/logout", post(logout_post))
         .route("/lang/{code}", get(set_lang))
@@ -256,6 +258,10 @@ async fn serve_js() -> impl IntoResponse {
         )],
         EDITOR_JS,
     )
+}
+
+async fn serve_icon_png() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "image/png")], ICON_PNG)
 }
 
 async fn login_get(State(state): State<AppState>, headers: HeaderMap) -> Response {

@@ -262,6 +262,24 @@ enum Cmd {
     },
     /// List connected machines recorded on the server/store.
     Machines,
+    /// Emit a compact live status snapshot for bar widgets, menu bars, and trays.
+    Status {
+        /// Skip querying the remote VPS and read only local Vault + SQLite.
+        #[arg(long)]
+        local_only: bool,
+    },
+    /// Open the Skill Meister Web UI (remote VPS when configured, or local server).
+    Open {
+        /// Relative route path starting with `/` (e.g. `/`, `/advisor`, `/groups`).
+        #[arg(long, default_value = "/")]
+        path: String,
+        /// Prefer Omarchy webapp window launcher when available on Linux.
+        #[arg(long)]
+        webapp: bool,
+        /// Force opening the local embedded HTTP server URL instead of remote sync URL.
+        #[arg(long)]
+        local: bool,
+    },
     /// Generate shell completions.
     Completions { shell: Shell },
 }
@@ -1097,6 +1115,36 @@ async fn main() -> Result<()> {
             let store = Store::open(&cfg.db_path())?;
             println!("{}", serde_json::to_string_pretty(&store.list_machines()?)?);
         }
+        Cmd::Status { local_only } => {
+            let payload = build_status_payload(&cfg, lang, local_only).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&payload)?);
+            } else {
+                let st = &payload["stats"];
+                let mode = if payload["remote_ok"].as_bool() == Some(true) {
+                    "remote"
+                } else {
+                    "local"
+                };
+                println!(
+                    "Skill Meister ({mode}): {}/{} active skills | ~{} tok (~{} saved) | {} events | {} groups",
+                    st["native_skills"].as_u64().unwrap_or(0),
+                    st["total_skills"].as_u64().unwrap_or(0),
+                    st["active_catalog_tokens"].as_u64().unwrap_or(0),
+                    st["saved_catalog_tokens"].as_u64().unwrap_or(0),
+                    st["total_usage_events"].as_u64().unwrap_or(0),
+                    payload["groups"].as_array().map_or(0, Vec::len),
+                );
+            }
+        }
+        Cmd::Open {
+            path,
+            webapp,
+            local,
+        } => {
+            let url = resolve_open_url(&cfg, &path, local)?;
+            launch_url(&url, webapp)?;
+        }
         Cmd::Completions { shell } => {
             let mut cmd = Cli::command();
             clap_complete::generate(shell, &mut cmd, "skill-meister", &mut io::stdout());
@@ -1104,4 +1152,145 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+async fn build_status_payload(
+    cfg: &AppConfig,
+    lang: Lang,
+    local_only: bool,
+) -> Result<serde_json::Value> {
+    let web_url = cfg
+        .sync
+        .server_url
+        .as_deref()
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:49400".to_owned());
+
+    if !local_only
+        && let Ok(Some(client)) = SyncClient::from_config(cfg)
+        && let Ok(bundle) = client.fetch_remote_status().await
+    {
+        let top_skills: Vec<serde_json::Value> = bundle
+            .usage
+            .get("skills")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().take(6).cloned().collect())
+            .unwrap_or_default();
+        let adv_arr = bundle.advisor.as_array().cloned().unwrap_or_default();
+        let top_recs: Vec<serde_json::Value> = adv_arr.iter().take(5).cloned().collect();
+        let groups: Vec<serde_json::Value> = bundle
+            .groups
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|g| {
+                        serde_json::json!({
+                            "id": g.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                            "name": g.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                            "count": g.get("members").and_then(|v| v.as_array()).map_or(0, Vec::len),
+                            "enabled": g.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Ok(serde_json::json!({
+            "machine": cfg.machine_name,
+            "web_url": web_url,
+            "lang": lang.code(),
+            "remote_ok": true,
+            "stats": bundle.usage.get("stats").cloned().unwrap_or_default(),
+            "top_skills": top_skills,
+            "top_recommendations": top_recs,
+            "advisor_count": adv_arr.len(),
+            "groups": groups,
+            "machines": bundle.machines,
+        }));
+    }
+
+    let vault = Vault::open_or_init(cfg.effective_vault_dir())?;
+    let store = Store::open(&cfg.db_path())?;
+    let stats = store.dashboard_stats(30)?;
+    let top_skills = store.usage_summary()?;
+    let recs = store.recommendations(30)?;
+    let groups: Vec<serde_json::Value> = vault
+        .list_groups()?
+        .into_iter()
+        .map(|g| {
+            serde_json::json!({
+                "id": g.id,
+                "name": g.name,
+                "count": g.members.len(),
+                "enabled": g.enabled,
+            })
+        })
+        .collect();
+    let machines = store.list_machines()?;
+    Ok(serde_json::json!({
+        "machine": cfg.machine_name,
+        "web_url": web_url,
+        "lang": lang.code(),
+        "remote_ok": false,
+        "stats": stats,
+        "top_skills": top_skills.into_iter().take(6).collect::<Vec<_>>(),
+        "top_recommendations": recs.iter().take(5).cloned().collect::<Vec<_>>(),
+        "advisor_count": recs.len(),
+        "groups": groups,
+        "machines": machines,
+    }))
+}
+
+fn resolve_open_url(cfg: &AppConfig, raw_path: &str, force_local: bool) -> Result<String> {
+    let path = if raw_path.is_empty() { "/" } else { raw_path };
+    if !path.starts_with('/') || path.starts_with("//") || path.contains("://") {
+        anyhow::bail!("invalid relative path: {path}");
+    }
+    let base = if force_local {
+        format!("http://{}", cfg.server.bind)
+    } else {
+        cfg.sync
+            .server_url
+            .as_deref()
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("http://{}", cfg.server.bind))
+    };
+    Ok(format!("{base}{path}"))
+}
+
+fn launch_url(url: &str, webapp: bool) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        if webapp && std::path::Path::new("/usr/bin/omarchy-launch-webapp").is_file() {
+            Command::new("/usr/bin/omarchy-launch-webapp")
+                .arg(url)
+                .spawn()
+                .with_context(|| format!("launching webapp {url}"))?;
+            return Ok(());
+        }
+        Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .with_context(|| format!("opening {url} via xdg-open"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = webapp;
+        Command::new("open")
+            .arg(url)
+            .spawn()
+            .with_context(|| format!("opening {url} via open"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = webapp;
+        Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()
+            .with_context(|| format!("opening {url}"))?;
+        Ok(())
+    }
 }

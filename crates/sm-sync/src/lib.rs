@@ -5,7 +5,9 @@ pub mod error;
 pub mod protocol;
 pub mod service;
 
-pub use client::{SyncClient, drain_spool_to_local, resolve_conflict, sync_vault_with_server};
+pub use client::{
+    RemoteStatusBundle, SyncClient, drain_spool_to_local, resolve_conflict, sync_vault_with_server,
+};
 pub use error::SyncError;
 pub use protocol::{
     ArtifactKey, EventsBatchRequest, ManifestEntry, OutcomesBatchRequest, PullRequest,

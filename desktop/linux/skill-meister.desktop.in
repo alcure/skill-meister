@@ -1,0 +1,41 @@
+[Desktop Entry]
+Type=Application
+Name=Skill Meister
+Name[pt_BR]=Skill Meister
+GenericName=Skill Usage & Catalog Manager
+GenericName[pt_BR]=Gerenciador de Skills e Uso
+Comment=Monitor skill usage, prompt tokens, groups, and cleanup recommendations across harnesses
+Comment[pt_BR]=Monitore o uso de skills, peso no prompt, grupos e sugestões de limpeza entre harnesses
+Exec=__BIN__ open --webapp
+TryExec=__BIN__
+Icon=skill-meister
+Terminal=false
+StartupNotify=true
+Categories=Development;Utility;
+Keywords=skills;ai;mcp;tokens;agents;catalog;
+Actions=Web;Tui;Advisor;Groups;Sync;
+
+[Desktop Action Web]
+Name=Open Web UI
+Name[pt_BR]=Abrir Frontend Web
+Exec=__BIN__ open --webapp
+
+[Desktop Action Tui]
+Name=Open Terminal (TUI)
+Name[pt_BR]=Abrir Terminal (TUI)
+Exec=__TUI_EXEC__
+
+[Desktop Action Advisor]
+Name=Cleanup Advisor
+Name[pt_BR]=Consultor de Limpeza
+Exec=__BIN__ open --webapp --path /advisor
+
+[Desktop Action Groups]
+Name=Skill Groups
+Name[pt_BR]=Grupos de Skills
+Exec=__BIN__ open --webapp --path /groups
+
+[Desktop Action Sync]
+Name=Sync & Apply Now
+Name[pt_BR]=Sincronizar e Aplicar
+Exec=__BIN__ sync --apply

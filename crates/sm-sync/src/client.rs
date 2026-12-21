@@ -247,6 +247,64 @@ impl SyncClient {
             .await?;
         check_json(resp).await
     }
+
+    /// Fetches combined live status from the remote server with a short timeout
+    /// so desktop tray/bar widgets never stall when offline.
+    ///
+    /// # Errors
+    /// Returns [`SyncError`] on timeout, transport, or HTTP errors.
+    pub async fn fetch_remote_status(&self) -> Result<RemoteStatusBundle, SyncError> {
+        let fast = Client::builder()
+            .timeout(Duration::from_millis(2500))
+            .build()?;
+        let usage = check_json(
+            fast.get(format!("{}/api/v1/usage", self.base_url))
+                .bearer_auth(&self.token)
+                .send()
+                .await?,
+        )
+        .await?;
+        let advisor = check_json(
+            fast.get(format!("{}/api/v1/advisor", self.base_url))
+                .bearer_auth(&self.token)
+                .send()
+                .await?,
+        )
+        .await?;
+        let groups = check_json(
+            fast.get(format!("{}/api/v1/groups", self.base_url))
+                .bearer_auth(&self.token)
+                .send()
+                .await?,
+        )
+        .await?;
+        let machines = check_json(
+            fast.get(format!("{}/api/v1/machines", self.base_url))
+                .bearer_auth(&self.token)
+                .send()
+                .await?,
+        )
+        .await?;
+        Ok(RemoteStatusBundle {
+            usage,
+            advisor,
+            groups,
+            machines,
+        })
+    }
+}
+
+/// Combined read-only status snapshot fetched from the remote server.
+#[derive(Debug, Clone)]
+pub struct RemoteStatusBundle {
+    /// Raw JSON returned by `GET /api/v1/usage`.
+    pub usage: serde_json::Value,
+    /// Raw JSON returned by `GET /api/v1/advisor`.
+    pub advisor: serde_json::Value,
+    /// Raw JSON returned by `GET /api/v1/groups`.
+    pub groups: serde_json::Value,
+    /// Raw JSON returned by `GET /api/v1/machines`.
+    pub machines: serde_json::Value,
 }
 
 /// Drains local spool files into `store` (and optionally to the remote VPS server).
