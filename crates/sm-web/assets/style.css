@@ -502,7 +502,12 @@ textarea.code {
   overflow-y: auto;
   overflow-wrap: normal;
 }
+.split-editor > * { min-width: 0; }
+#sm-editor-form .row-actions { flex-wrap: wrap; }
+#sm-editor, #sm-preview { overflow-anchor: none; }
+#sm-preview img { max-width: 100%; height: auto; }
 .preview-box {
+  overflow-wrap: anywhere;
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 14px 18px;

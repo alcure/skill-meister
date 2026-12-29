@@ -321,20 +321,98 @@
     }
   }
 
+  const previewStatus = document.getElementById("sm-preview-status");
+  const expectedScroll = new WeakMap();
+  let positions = [];
+  let timer, pending, queued, layoutFrame;
+
+  function measureBlocks() {
+    const maxCode = editor.scrollHeight - editor.clientHeight;
+    const maxView = preview.scrollHeight - preview.clientHeight;
+    positions = [[0, 0]];
+    if (maxCode <= 0 || maxView <= 0) return;
+    const style = getComputedStyle(editor);
+    const height = parseFloat(style.lineHeight);
+    const top = preview.getBoundingClientRect().top - preview.scrollTop + preview.clientTop;
+    // Align the reading area, leaving context above the current paragraph.
+    const codeContext = editor.clientHeight / 3;
+    const viewContext = preview.clientHeight / 3;
+    for (const marker of preview.querySelectorAll(":scope > [data-sm-line]")) {
+      const block = marker.nextElementSibling;
+      if (!block) continue;
+      const x = Number(marker.dataset.smLine) * height + parseFloat(style.paddingTop) - codeContext;
+      const y = block.getBoundingClientRect().top - top - viewContext;
+      const last = positions[positions.length - 1];
+      if (x > last[0] && y > last[1] && x < maxCode && y < maxView) {
+        positions.push([x, y]);
+      }
+    }
+    positions.push([maxCode, maxView]);
+  }
+
+  function syncScroll(source, force = false) {
+    const y = source.scrollTop;
+    const expected = expectedScroll.get(source);
+    expectedScroll.delete(source);
+    if (!force && Math.abs(y - expected) < 1) return;
+    if (positions.length < 2) return;
+    const axis = source === editor ? 0 : 1;
+    const target = axis ? editor : preview;
+    let lo = 0, hi = positions.length - 1;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (positions[mid][axis] <= y) lo = mid;
+      else hi = mid;
+    }
+    const a = positions[lo], b = positions[hi];
+    const ratio = (y - a[axis]) / (b[axis] - a[axis]);
+    const next = a[1-axis] + ratio * (b[1-axis] - a[1-axis]);
+    if (Math.abs(next - target.scrollTop) < 0.5) return;
+    target.scrollTop = next;
+    expectedScroll.set(target, target.scrollTop);
+  }
+
+  function realign() {
+    cancelAnimationFrame(layoutFrame);
+    layoutFrame = requestAnimationFrame(() => {
+      measureBlocks();
+      syncScroll(editor, true);
+    });
+  }
+
   async function refreshPreview() {
     if (!editor || !preview) return;
+    clearTimeout(timer);
+    timer = null;
+    // Coalesce edits during a request, so continuous typing cannot starve the preview.
+    if (pending) {
+      queued = true;
+      return;
+    }
+    pending = true;
     try {
       const resp = await fetch("/api/v1/preview", {
         method: "POST",
+        signal: AbortSignal.timeout(8000),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ content: editor.value }),
       });
-      if (resp.ok) {
-        const data = await resp.json();
-        preview.innerHTML = data.html || "";
-      }
+      if (!resp.ok) throw new Error();
+      const data = await resp.json();
+      preview.innerHTML = data.html || "";
+      measureBlocks();
+      syncScroll(editor, true);
+      expectedScroll.set(preview, preview.scrollTop);
+      const live = isPt ? "Prévia ao vivo" : "Live preview";
+      if (previewStatus.textContent !== live) previewStatus.textContent = live;
     } catch (_err) {
-      // Ignore transient preview errors while typing.
+      previewStatus.textContent = isPt ? "Prévia desatualizada" : "Preview out of date";
+    } finally {
+      pending = false;
+      if (queued) {
+        queued = false;
+        refreshPreview();
+      }
     }
   }
 
@@ -356,7 +434,14 @@
     updateGutterAndStats();
     editor.addEventListener("scroll", function () {
       if (gutter) gutter.scrollTop = editor.scrollTop;
+      syncScroll(editor);
     });
+    preview.addEventListener("scroll", () => syncScroll(preview));
+    preview.addEventListener("load", realign, true);
+    const sizes = new ResizeObserver(realign);
+    sizes.observe(editor);
+    sizes.observe(preview);
+    document.fonts.ready.then(realign);
     editor.addEventListener("keydown", function (e) {
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key.toLowerCase() === "s") {
@@ -378,14 +463,12 @@
         const end = editor.selectionEnd;
         editor.value = editor.value.slice(0, start) + "  " + editor.value.slice(end);
         editor.selectionStart = editor.selectionEnd = start + 2;
-        updateGutterAndStats();
+        editor.dispatchEvent(new Event("input"));
       }
     });
-    let timer = null;
     editor.addEventListener("input", function () {
       updateGutterAndStats();
-      clearTimeout(timer);
-      timer = setTimeout(refreshPreview, 400);
+      if (!timer) timer = setTimeout(refreshPreview, 80);
     });
     refreshPreview();
   }

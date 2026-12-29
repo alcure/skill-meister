@@ -1,6 +1,6 @@
 //! Server-side HTML views designed with gallery-stone/emerald tokens, zero clutter, and full DX.
 
-use pulldown_cmark::{Options, Parser, html};
+use pulldown_cmark::{Event, Options, Parser, html};
 use sm_core::i18n::{I18n, Lang};
 use sm_core::model::{
     ArtifactKind, ConflictRecord, DiscoveredModels, HarnessId, JudgeBackend, JudgeConfig, JudgeJob,
@@ -79,7 +79,34 @@ pub fn render_markdown(md: &str) -> String {
     } else {
         md
     };
-    let parser = Parser::new_ext(body, opts);
+    // Mark top-level source blocks without changing the rendered layout.
+    // Offsets are UTF-8 byte positions, including the omitted frontmatter.
+    let mut depth = 0usize;
+    let mut line = 0usize;
+    let mut previous = 0;
+    let parser = Parser::new_ext(body, opts)
+        .into_offset_iter()
+        .flat_map(|(event, range)| {
+            let marker = if depth == 0 && matches!(event, Event::Start(_) | Event::Rule) {
+                let offset = md.len() - body.len() + range.start;
+                line += md.as_bytes()[previous..offset]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count();
+                previous = offset;
+                Some(Event::Html(
+                    format!(r#"<span hidden data-sm-line="{line}"></span>"#).into(),
+                ))
+            } else {
+                None
+            };
+            match event {
+                Event::Start(_) => depth += 1,
+                Event::End(_) => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            marker.into_iter().chain(std::iter::once(event))
+        });
     let mut html_out = String::new();
     html::push_html(&mut html_out, parser);
     html_out
@@ -1087,6 +1114,7 @@ pub fn editor_page(
       <div class="editor-toolbar">
         <strong><code>{}</code></strong>
         <div class="row-actions">
+          <small id="sm-preview-status" class="muted" role="status"></small>
           <button id="sm-btn-preview" class="btn btn-sm" type="button">{}</button>
           <button class="btn btn-primary btn-sm" type="submit">{}</button>
         </div>
@@ -1101,7 +1129,7 @@ pub fn editor_page(
           <pre id="sm-gutter" class="line-gutter">1</pre>
           <textarea id="sm-editor" class="code" name="content" spellcheck="false" wrap="off">{}</textarea>
         </div>
-        <div id="sm-preview" class="preview-box"></div>
+        <div id="sm-preview" class="preview-box" tabindex="0"></div>
       </div>
     </form>
   </section>
