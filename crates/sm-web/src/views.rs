@@ -102,6 +102,11 @@ pub fn layout(i18n: &I18n, active: &str, title: &str, body: &str) -> String {
         ("/judge", "judge", i18n.t("nav-judge")),
         ("/import", "import", i18n.t("nav-import")),
         ("/conflicts", "conflicts", i18n.t("nav-conflicts")),
+        (
+            "/sync-log",
+            "sync-log",
+            tr(lang, "Sync log", "Histórico de sincronização").to_string(),
+        ),
         ("/machines", "machines", i18n.t("nav-machines")),
         ("/telemetry", "telemetry", i18n.t("nav-telemetry")),
     ]
@@ -2186,4 +2191,115 @@ fn short_ts(ts: &str) -> String {
 
 fn short_ts_str(ts: &str) -> &str {
     if ts.len() >= 16 { &ts[..16] } else { ts }
+}
+
+/// Server timeline with first verified receipt per machine, in UTC.
+pub(crate) fn delivery_page(
+    i: &I18n,
+    log: &[sm_store::store::Delivery],
+    filter: &str,
+    offset: u32,
+) -> String {
+    use std::fmt::Write;
+    let l = i.lang();
+    let title = tr(l, "Sync log", "Histórico de sincronização");
+    let hint = tr(
+        l,
+        "First verified Vault receipt per machine for new and updated skills. Tracking starts at the initial inventory. Times in UTC.",
+        "Primeiro recebimento verificado no Vault de cada máquina. O histórico registra criações e alterações a partir do catálogo inicial. Horários em UTC.",
+    );
+    let search = tr(l, "Filter by skill", "Filtrar por skill");
+    let q = esc(filter);
+    let mut body = format!(
+        r#"<div class="page-head"><div><h1>{title}</h1><p>{hint}</p></div></div>
+    <form class="controls-row" method="get"><input type="search" name="skill" value="{q}" aria-label="{search}" placeholder="{search}"><button class="btn btn-primary">{search}</button></form>
+    <div class="table-wrap"><table><thead><tr><th>{}</th><th>Skill</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>"#,
+        tr(l, "Server (UTC)", "Servidor (UTC)"),
+        tr(l, "Source · edited", "Origem · alteração"),
+        tr(l, "Delivery", "Entrega"),
+        tr(l, "Machines", "Máquinas")
+    );
+    for row in log.iter().take(100) {
+        let mode = match row.mode.as_str() {
+            "disabled" => tr(l, "Disabled", "Desativada"),
+            "on_demand" => tr(l, "On demand", "Sob demanda"),
+            _ => tr(l, "Native", "Nativa"),
+        };
+        let kind = if row.baseline {
+            tr(l, "Initial inventory", "Catálogo inicial")
+        } else {
+            tr(l, "Revision", "Revisão")
+        };
+        let _ = write!(
+            body,
+            r#"<tr><td>{}<br><small class="muted">{kind}</small></td><td><strong>{}</strong><br>rev {}</td><td>{}<br><small class="muted">{}</small></td><td>{mode}</td><td>"#,
+            esc(&row
+                .seen
+                .chars()
+                .take(19)
+                .collect::<String>()
+                .replace('T', " ")),
+            esc(&row.skill),
+            row.revision,
+            esc(&row.source),
+            esc(&row
+                .changed
+                .chars()
+                .take(19)
+                .collect::<String>()
+                .replace('T', " "))
+        );
+        for (name, at) in &row.machines {
+            let (class, label) = match at {
+                Some(t) => (
+                    "state-active",
+                    t.chars().take(19).collect::<String>().replace('T', " "),
+                ),
+                None => (
+                    "state-disabled",
+                    tr(l, "Unconfirmed", "Sem confirmação").to_string(),
+                ),
+            };
+            let _ = write!(
+                body,
+                r#"<div><span class="state-dot {class}">{}</span> <small>{}</small></div>"#,
+                esc(name),
+                esc(&label)
+            );
+        }
+        body.push_str("</td></tr>");
+    }
+    body.push_str("</tbody></table></div>");
+    if log.is_empty() {
+        body.push_str(tr(
+            l,
+            "No matching revisions.",
+            "Nenhuma revisão encontrada.",
+        ));
+    }
+    let _ = write!(
+        body,
+        r#"<form class="controls-row mt-16" method="get"><input type="hidden" name="skill" value="{q}">"#
+    );
+    for (show, next, label) in [
+        (
+            offset > 0,
+            offset.saturating_sub(100),
+            tr(l, "Newer", "Mais recentes"),
+        ),
+        (
+            log.len() > 100,
+            offset.saturating_add(100),
+            tr(l, "Older", "Mais antigas"),
+        ),
+    ] {
+        if show {
+            let _ = write!(
+                body,
+                r#"<button class="btn" name="offset" value="{next}">{label}</button>"#
+            );
+        }
+    }
+    body.push_str("</form>");
+    layout(i, "sync-log", title, &body)
 }

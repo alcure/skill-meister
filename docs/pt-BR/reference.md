@@ -253,3 +253,7 @@ Cada código vale uma vez. Após cinco erros com a mesma chave, aguarde 15 minut
 **Troca de aparelho ou perda da chave.** Se ainda tiver o token, execute `skill-meister token list` no servidor. Use o UUID exato em `skill-meister token reset-recovery <id>` e refaça o cadastro no painel. O comando desativa a recuperação anterior sem mudar o token.
 
 **Sem configuração prévia ou sem os dois fatores e sem o token.** No terminal privado do servidor, use `skill-meister token create novo-admin --role admin`. Guarde o resultado em um gerenciador de senhas. Confirme o acesso antes de revogar o antigo pelo UUID com `skill-meister token revoke <id>`. Na instalação Docker, prefixe os comandos com `docker exec skill-meister`. Não cole segredos em conversas ou logs.
+
+### Histórico de sincronização
+
+Em `/sync-log`, filtre pelo nome da skill. Cada linha mostra a revisão observada pelo servidor, a origem registrada, a política de entrega e a primeira confirmação de cada máquina em UTC. O catálogo inicial indica quando o histórico começou. As máquinas informam o recebimento após verificar a cópia local no ciclo automático ou em `sync --apply`. Uma confirmação registra o recebimento da revisão, inclusive para skills sob demanda ou desativadas. Ela não indica uso. “Sem confirmação” também pode significar que a máquina pulou uma versão, está offline ou ainda não foi atualizada. O histórico não grava o corpo das skills.

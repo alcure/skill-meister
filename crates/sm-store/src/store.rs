@@ -1,5 +1,7 @@
 //! Thread-safe SQLite store serving as the derived index and telemetry database.
 
+mod delivery;
+pub use delivery::{Delivery, Receipts};
 mod recovery;
 pub use recovery::Enrollment;
 
@@ -295,6 +297,28 @@ impl Store {
                  meta_json TEXT NOT NULL,
                  PRIMARY KEY (kind, id)
              );
+
+             CREATE TABLE IF NOT EXISTS skill_history (
+                 seq INTEGER PRIMARY KEY, skill TEXT NOT NULL, rev INTEGER NOT NULL,
+                 digest TEXT NOT NULL, source TEXT NOT NULL, seen TEXT NOT NULL,
+                 baseline INTEGER NOT NULL, mode TEXT NOT NULL, stamp TEXT NOT NULL, UNIQUE(skill,rev,digest,mode,stamp)
+             );
+             CREATE TABLE IF NOT EXISTS skill_receipts (
+                 event INTEGER NOT NULL, machine TEXT NOT NULL, received TEXT NOT NULL,
+                 PRIMARY KEY(event,machine)
+             );
+             CREATE TRIGGER IF NOT EXISTS skill_observed AFTER INSERT ON artifacts
+             WHEN NEW.kind='skill' BEGIN
+                 INSERT INTO skill_history(skill,rev,digest,source,seen,baseline,mode,stamp)
+                 VALUES(NEW.id,NEW.revision,NEW.content_hash,NEW.updated_by_machine,
+                     strftime('%Y-%m-%dT%H:%M:%fZ','now'),0,
+                     CASE WHEN json_extract(NEW.meta_json,'$.enabled')=0 THEN 'disabled' ELSE NEW.delivery END,NEW.updated_at)
+                 ON CONFLICT DO NOTHING;
+             END;
+             INSERT OR IGNORE INTO skill_history(skill,rev,digest,source,seen,baseline,mode,stamp)
+             SELECT id,revision,content_hash,updated_by_machine,strftime('%Y-%m-%dT%H:%M:%fZ','now'),1,
+                 CASE WHEN json_extract(meta_json,'$.enabled')=0 THEN 'disabled' ELSE delivery END,updated_at
+             FROM artifacts WHERE kind='skill' AND NOT EXISTS(SELECT 1 FROM skill_history) ORDER BY updated_at;
 
              CREATE VIRTUAL TABLE IF NOT EXISTS artifacts_fts USING fts5(
                  kind UNINDEXED,

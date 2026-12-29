@@ -729,6 +729,9 @@ async fn main() -> Result<()> {
                 let plan = build_apply_plan(&vault, &home, &harnesses, None)?;
                 let _ = apply_plan(&plan, &cfg.backups_dir())?;
             }
+            if apply && let Err(e) = client.confirm_skills(&vault, &cfg, &home).await {
+                tracing::warn!("receipt deferred until next sync: {e}");
+            }
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -1624,6 +1627,9 @@ async fn daemon_cycle(
         if report.pulled > 0 || report.tombstones > 0 {
             let plan = build_apply_plan(vault, home, &detect_installed_harnesses(home), None)?;
             apply_plan(&plan, &cfg.backups_dir())?;
+        }
+        if let Err(e) = client.confirm_skills(vault, cfg, home).await {
+            tracing::warn!("receipt deferred until next sync: {e}");
         }
     }
     Ok(())

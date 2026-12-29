@@ -253,3 +253,7 @@ Each code works once. After five errors with the same key, wait 15 minutes. The 
 **Lost key or new phone.** If you still have the token, run `skill-meister token list` on the server. Use the exact UUID with `skill-meister token reset-recovery <id>` and enroll again in the dashboard. This disables the old recovery method and keeps the token valid.
 
 **No previous setup or missing both the token and a recovery factor.** In a private server terminal, run `skill-meister token create new-admin --role admin`. Store the result in a password manager. Verify access before revoking the old token by UUID with `skill-meister token revoke <id>`. For Docker, prefix these commands with `docker exec skill-meister`. Keep secrets out of chats and logs.
+
+### Sync log
+
+Filter by skill name at `/sync-log`. Each row shows the revision observed by the server, recorded source, delivery policy and first acknowledgement per machine in UTC. The initial inventory marks the start of tracking. Clients report verified local copies after automatic sync or `sync --apply`. An acknowledgement records receipt, including disabled and on-demand skills. It does not imply usage. Unconfirmed machines may have skipped that revision, be offline or need an upgrade. History stores no skill bodies.

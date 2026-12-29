@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
+import urllib.request
 import subprocess
 import sys
 import tempfile
@@ -48,7 +50,7 @@ def main(root):
         (home / "data").mkdir(parents=True)
         (home / ".agents").mkdir()
         (home / ".claude").mkdir()
-        cfg = f'machine_name = "{home.name}"\ndata_dir = "{home}/data"\n[sync]\nsync_interval_secs = 15\n'
+        cfg = f'machine_id = "test-{home.name}"\nmachine_name = "{home.name}"\ndata_dir = "{home}/data"\n[sync]\nsync_interval_secs = 15\n'
         if home != server:
             cfg += f'server_url = "http://{addr}"\n'
         if home == a:
@@ -73,6 +75,12 @@ def main(root):
     src.write_text("edited before first scan")
     first = a / ".agents/skills/sample/SKILL.md"
     second = b / ".agents/skills/sample/SKILL.md"
+    def receipts():
+        with sqlite3.connect(server / "data/skill-meister.db") as db:
+            return db.execute("""SELECT rev, count(machine) FROM skill_history h
+                LEFT JOIN skill_receipts r ON h.seq=r.event WHERE skill='sample'
+                GROUP BY h.seq ORDER BY h.seq""").fetchall()
+
     with service(server, "serve", "--bind", addr):
         time.sleep(0.5)
         with service(a, "daemon"):
@@ -84,8 +92,16 @@ def main(root):
             src.write_text("edited during daemon")
             eventually(lambda: first.is_file() and first.read_text() == src.read_text())
             time.sleep(0.5)
+            eventually(lambda: receipts() == [(2, 2), (3, 1)])
             run(b, "sync", "--apply")
             assert second.read_text() == src.read_text()
+            assert receipts() == [(2, 2), (3, 2)]
+            req = urllib.request.Request(f"http://{addr}/sync-log?skill=sample",
+                                         headers={"Authorization": "Bearer " + token.strip()})
+            with urllib.request.urlopen(req) as response:
+                body = response.read().decode()
+                assert "sample" in body and "first" in body and "second" in body
+                assert "edited during daemon" not in body
         skills[0]["clients"] = ["codex"]
         catalog.write_text(json.dumps(dict(skills=skills)))
         run(a, "sync", "--apply")

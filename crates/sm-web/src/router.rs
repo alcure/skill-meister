@@ -128,6 +128,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/import/new", post(import_new_post))
         .route("/conflicts", get(conflicts_get))
         .route("/conflicts/{id}/resolve", post(conflicts_resolve))
+        .route("/sync-log", get(sync_log))
+        .route(
+            "/api/v1/sync/receipts",
+            post(receipts).layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)),
+        )
         .route("/machines", get(machines_get))
         .route("/machines/tokens", post(machines_create_token))
         .route("/machines/tokens/{id}/revoke", post(machines_revoke_token))
@@ -1681,6 +1686,39 @@ async fn conflicts_resolve(
     Redirect::to("/conflicts").into_response()
 }
 
+async fn receipts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(report): Json<sm_store::store::Receipts>,
+) -> Result<Response, Response> {
+    require_api_auth(&state, &headers)?;
+    let accepted = state
+        .store
+        .record_receipts(&report)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    Ok(Json(json!({"accepted":accepted})).into_response())
+}
+
+async fn sync_log(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<BTreeMap<String, String>>,
+) -> Result<Response, Response> {
+    require_web_auth(&state, &headers)?;
+    let filter = q.get("skill").map(String::as_str).unwrap_or("").trim();
+    let offset = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let log = state
+        .store
+        .delivery_log(filter, offset)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    Ok(html_resp(views::delivery_page(
+        &i18n_for(&state, &headers),
+        &log,
+        filter,
+        offset,
+    )))
+}
+
 async fn machines_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(r) = recovery::admin(&state, &headers) {
         return r;
@@ -2251,6 +2289,7 @@ mod tests {
                 "/artifact/skill/skill-meister",
                 "/machines",
                 "/machines/recovery",
+                "/sync-log",
                 "/telemetry",
                 "/api/v1/projects",
                 "/api/v1/judge/config",

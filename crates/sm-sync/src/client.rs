@@ -214,6 +214,55 @@ impl SyncClient {
         Ok(val.get("deleted").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
     }
 
+    /// Acknowledge verified bundles only after a successful application cycle.
+    pub async fn confirm_skills(
+        &self,
+        vault: &Vault,
+        cfg: &AppConfig,
+        home: &Path,
+    ) -> Result<(), SyncError> {
+        let harnesses = detect_installed_harnesses(home);
+        let drift = sm_harnesses::scan_drift(vault, home, &harnesses, None)?;
+        let mut skills = Vec::new();
+        for m in vault.list_artifacts()? {
+            if m.kind != ArtifactKind::Skill || (m.enabled && drift.iter().any(|d| d.name == m.id))
+            {
+                continue;
+            }
+            let dir = vault.bundle_dir(m.kind, &m.id);
+            if dir.join("SKILL.md").is_file()
+                && compute_bundle_hash(&dir).is_ok_and(|hash| hash == m.content_hash)
+            {
+                let mode = if m.enabled {
+                    m.delivery.as_str()
+                } else {
+                    "disabled"
+                };
+                skills.push((
+                    m.id,
+                    m.revision,
+                    m.content_hash,
+                    mode.to_owned(),
+                    m.updated_at,
+                ));
+            }
+        }
+        let response = self
+            .http
+            .post(format!("{}/api/v1/sync/receipts", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&sm_store::store::Receipts {
+                machine_id: cfg.machine_id.clone(),
+                skills,
+            })
+            .send()
+            .await?;
+        if response.status() != reqwest::StatusCode::NOT_FOUND {
+            response.error_for_status()?;
+        }
+        Ok(())
+    }
+
     /// Sends a heartbeat describing this machine and its detected harnesses.
     ///
     /// # Errors
