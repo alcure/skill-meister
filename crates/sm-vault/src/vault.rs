@@ -961,15 +961,7 @@ impl Vault {
             meta.content_hash = new_hash;
             meta.updated_at = now_rfc3339();
             meta.updated_by_machine = machine_name.to_owned();
-            if let Origin::GitRepo {
-                upstream_hash: Some(ref up),
-                ref mut modified_locally,
-                ..
-            } = meta.origin
-                && meta.content_hash != *up
-            {
-                *modified_locally = true;
-            }
+            flag_local_edit(&mut meta);
         }
         let meta_path = self.artifact_dir(kind, id).join(META_FILE);
         write_atomic(&meta_path, toml::to_string_pretty(&meta)?.as_bytes())?;
@@ -1225,7 +1217,18 @@ impl Vault {
     }
 }
 
-fn collect_tree_files(
+pub(crate) fn flag_local_edit(meta: &mut ArtifactMeta) {
+    if let Origin::GitRepo {
+        upstream_hash: Some(ref up),
+        ref mut modified_locally,
+        ..
+    } = meta.origin
+    {
+        *modified_locally = meta.content_hash != *up;
+    }
+}
+
+pub(crate) fn collect_tree_files(
     repo: &Repository,
     tree: &git2::Tree<'_>,
     prefix: &str,
@@ -1288,6 +1291,10 @@ pub fn is_ignored_rel_path(rel: &str) -> bool {
 /// # Errors
 /// Returns [`VaultError`] if walking or reading bundle files fails.
 pub fn compute_bundle_hash(bundle: &Path) -> Result<String, VaultError> {
+    bundle_digest(bundle, false)
+}
+
+pub(crate) fn bundle_digest(bundle: &Path, normalize: bool) -> Result<String, VaultError> {
     if !bundle.exists() {
         return Ok(String::new());
     }
@@ -1312,13 +1319,33 @@ pub fn compute_bundle_hash(bundle: &Path) -> Result<String, VaultError> {
     for (rel, path) in entries {
         let bytes = fs::read(&path).map_err(|e| VaultError::io(path.display().to_string(), e))?;
         let exec = is_executable(&path);
-        hasher.update(rel.as_bytes());
-        hasher.update([0u8, u8::from(exec), 0u8]);
-        hasher.update((bytes.len() as u64).to_le_bytes());
-        hasher.update(&bytes);
-        hasher.update([0xffu8]);
+        hash_entry(&mut hasher, &rel, &bytes, exec, normalize);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+pub(crate) fn hash_entry(
+    hasher: &mut Sha256,
+    rel: &str,
+    bytes: &[u8],
+    exec: bool,
+    normalize: bool,
+) {
+    let normalized;
+    let data = if normalize
+        && !bytes.contains(&0)
+        && let Ok(text) = std::str::from_utf8(bytes)
+    {
+        normalized = text.replace("\r\n", "\n");
+        normalized.as_bytes()
+    } else {
+        bytes
+    };
+    hasher.update(rel.as_bytes());
+    hasher.update([0u8, u8::from(exec), 0u8]);
+    hasher.update((data.len() as u64).to_le_bytes());
+    hasher.update(data);
+    hasher.update([0xffu8]);
 }
 
 /// Reads the primary document body (`SKILL.md` or first `.md`/text file) and total bundle bytes.
@@ -1449,7 +1476,7 @@ pub fn unpack_bundle_tar_gz(bytes: &[u8], target: &Path) -> Result<(), VaultErro
     Ok(())
 }
 
-fn copy_dir_clean(src: &Path, dst: &Path) -> Result<(), VaultError> {
+pub(crate) fn copy_dir_clean(src: &Path, dst: &Path) -> Result<(), VaultError> {
     for entry in WalkDir::new(src).sort_by_file_name() {
         let entry = entry.map_err(|e| VaultError::InvalidPath(e.to_string()))?;
         let rel = entry
@@ -1625,7 +1652,7 @@ fn glob_match_chars(pat: &[char], txt: &[char]) -> bool {
     pi == pat.len()
 }
 
-fn validate_id(id: &str) -> Result<(), VaultError> {
+pub(crate) fn validate_id(id: &str) -> Result<(), VaultError> {
     if id.is_empty()
         || id.contains('/')
         || id.contains('\\')
@@ -1660,7 +1687,7 @@ fn validate_rel_path(rel: &str) -> Result<String, VaultError> {
     Ok(normalized)
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| VaultError::io(parent.display().to_string(), e))?;
     }

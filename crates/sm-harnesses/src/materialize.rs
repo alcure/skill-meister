@@ -66,6 +66,28 @@ pub fn build_apply_plan(
     harnesses: &[HarnessId],
     omp_agent_dir: Option<&Path>,
 ) -> Result<ApplyPlan, HarnessError> {
+    plan_for(vault, home, harnesses, omp_agent_dir, false)
+}
+
+/// Repair managed skills only. Never take over an unrelated directory on a timer.
+///
+/// # Errors
+/// Returns an error if the Vault cannot be read.
+pub fn managed_skill_plan(
+    vault: &Vault,
+    home: &Path,
+    harnesses: &[HarnessId],
+) -> Result<ApplyPlan, HarnessError> {
+    plan_for(vault, home, harnesses, None, true)
+}
+
+fn plan_for(
+    vault: &Vault,
+    home: &Path,
+    harnesses: &[HarnessId],
+    omp_agent_dir: Option<&Path>,
+    skills_only: bool,
+) -> Result<ApplyPlan, HarnessError> {
     let os = OsTarget::current();
     let artifacts = vault.list_artifacts()?;
     let manifest = vault.load_manifest()?;
@@ -75,6 +97,15 @@ pub fn build_apply_plan(
     let mut plan = ApplyPlan::default();
 
     for meta in &artifacts {
+        if skills_only
+            && (meta.kind != ArtifactKind::Skill
+                || manifest
+                    .tombstones
+                    .iter()
+                    .any(|t| t.kind == meta.kind && t.id == meta.id))
+        {
+            continue;
+        }
         if !meta.allows_os(os) {
             continue;
         }
@@ -89,6 +120,11 @@ pub fn build_apply_plan(
                     let roots = skill_roots_for_harness(home, *h, omp_agent_dir);
                     for root in roots {
                         let target = root.join(&meta.id);
+                        if (target.exists() || target.is_symlink())
+                            && !is_managed_or_legacy_omp(&target, vault.root())
+                        {
+                            continue;
+                        }
                         if allowed && meta.enabled && meta.delivery == SkillDelivery::Native {
                             push_link_or_copy(
                                 &mut plan,
@@ -255,7 +291,8 @@ pub fn build_apply_plan(
                 }
             }
             _ => {
-                if harness_set.contains(&HarnessId::Omp)
+                if !skills_only
+                    && harness_set.contains(&HarnessId::Omp)
                     && let Some(ref dest) = tomb.destination
                 {
                     let target = agent_root.join(dest);
@@ -735,6 +772,16 @@ mod tests {
             .unwrap();
 
         let harnesses = [HarnessId::Claude, HarnessId::Antigravity];
+        let unrelated = home.join(".claude/skills/alpha");
+        fs::create_dir_all(&unrelated).unwrap();
+        assert_eq!(
+            managed_skill_plan(&vault, &home, &harnesses)
+                .unwrap()
+                .ops
+                .len(),
+            2
+        );
+        fs::remove_dir(unrelated).unwrap();
         let plan = build_apply_plan(&vault, &home, &harnesses, None).unwrap();
         assert_eq!(plan.ops.len(), 3, "claude + 2 antigravity roots");
         let rep = apply_plan(&plan, &backups).unwrap();

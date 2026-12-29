@@ -62,6 +62,9 @@ pub struct SyncConfig {
     /// Path to owner-only file holding the machine bearer token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_file: Option<PathBuf>,
+    /// Optional local OMP-Skills checkout to monitor alongside managed Vault bundles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omp_skills_dir: Option<PathBuf>,
     /// Seconds between spool drains in daemon mode.
     #[serde(default = "default_drain_secs")]
     pub drain_interval_secs: u64,
@@ -81,6 +84,7 @@ impl Default for SyncConfig {
         Self {
             server_url: None,
             token_file: None,
+            omp_skills_dir: None,
             drain_interval_secs: default_drain_secs(),
             sync_interval_secs: default_sync_secs(),
             drift_interval_secs: default_drift_secs(),

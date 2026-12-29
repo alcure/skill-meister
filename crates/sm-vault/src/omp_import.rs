@@ -155,48 +155,7 @@ pub fn import_omp_skills(
         if !src.join("SKILL.md").is_file() {
             continue;
         }
-        let skill_md = fs::read_to_string(src.join("SKILL.md")).unwrap_or_default();
-        let fm = parse_frontmatter(&skill_md);
-        let clients = item.clients.as_ref().map(|list| {
-            list.iter()
-                .filter_map(|c| c.parse::<HarnessId>().ok())
-                .collect::<Vec<_>>()
-        });
-        let license = detect_license(&src, fm.license.as_deref());
-        let mut tags = vec![item.component.clone()];
-        if fm.hide {
-            tags.push("hidden".to_owned());
-        }
-        if let Some(ref gs) = item.gate_scope {
-            tags.push(format!("gate:{gs}"));
-        }
-        let meta = ArtifactMeta {
-            id: item.name.clone(),
-            kind: ArtifactKind::Skill,
-            name: fm.name.unwrap_or_else(|| item.name.clone()),
-            description: fm.description.unwrap_or_default(),
-            collection: item.component.clone(),
-            tags,
-            clients,
-            os: None,
-            delivery: SkillDelivery::Native,
-            enabled: true,
-            visibility: Visibility::Private,
-            license,
-            origin: origin.clone(),
-            destination: None,
-            gate_scope: item.gate_scope.clone(),
-            legal_gate: item.component == "juridicas",
-            windows_source: None,
-            windows_launcher: None,
-            installed_key: None,
-            omp_group: None,
-            content_hash: String::new(),
-            revision: 1,
-            base_revision: 0,
-            updated_at: now_rfc3339(),
-            updated_by_machine: machine_name.to_owned(),
-        };
+        let meta = skill_meta(item, &src, &origin, machine_name);
         vault.write_artifact_from_source(meta, &src, "")?;
         report.skills += 1;
     }
@@ -526,6 +485,54 @@ pub fn import_omp_skills(
 
     Ok(report)
 }
+
+fn skill_meta(item: &SkillItem, src: &Path, origin: &Origin, machine_name: &str) -> ArtifactMeta {
+    let skill_md = fs::read_to_string(src.join("SKILL.md")).unwrap_or_default();
+    let fm = parse_frontmatter(&skill_md);
+    let clients = item.clients.as_ref().map(|list| {
+        list.iter()
+            .filter_map(|c| c.parse::<HarnessId>().ok())
+            .collect::<Vec<_>>()
+    });
+    let license = detect_license(src, fm.license.as_deref());
+    let mut tags = vec![item.component.clone()];
+    if fm.hide {
+        tags.push("hidden".to_owned());
+    }
+    if let Some(ref gs) = item.gate_scope {
+        tags.push(format!("gate:{gs}"));
+    }
+    ArtifactMeta {
+        id: item.name.clone(),
+        kind: ArtifactKind::Skill,
+        name: fm.name.unwrap_or_else(|| item.name.clone()),
+        description: fm.description.unwrap_or_default(),
+        collection: item.component.clone(),
+        tags,
+        clients,
+        os: None,
+        delivery: SkillDelivery::Native,
+        enabled: true,
+        visibility: Visibility::Private,
+        license,
+        origin: origin.clone(),
+        destination: None,
+        gate_scope: item.gate_scope.clone(),
+        legal_gate: item.component == "juridicas",
+        windows_source: None,
+        windows_launcher: None,
+        installed_key: None,
+        omp_group: None,
+        content_hash: String::new(),
+        revision: 1,
+        base_revision: 0,
+        updated_at: now_rfc3339(),
+        updated_by_machine: machine_name.to_owned(),
+    }
+}
+
+mod watch;
+pub use watch::{acknowledge, pending_parent, refresh_skills};
 
 fn slugify_destination(dest: &str) -> String {
     let mut out = String::with_capacity(dest.len());

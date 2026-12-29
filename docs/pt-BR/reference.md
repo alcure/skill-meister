@@ -214,6 +214,7 @@ machine_name = "minha-maquina"
 # data_dir = "/custom/data"    # padrão: ~/.local/share/skill-meister
 
 [sync]
+# omp_skills_dir = "/home/user/OMP-Skills"
 server_url = "https://<sua-vps>.ts.net:8445"
 # token_file = "/caminho/para/auth-token"  # padrão: <data_dir>/auth-token
 drain_interval_secs = 15
@@ -229,3 +230,11 @@ enable_mcp = false
 hash_project_paths = true
 cold_days = 30
 ```
+
+### Atualização automática de skills
+
+A cada ciclo de sincronização, o daemon detecta edições nos arquivos do Vault, inclusive por links dos clientes. Ele atualiza o índice e repara os links das skills nativas mesmo sem conexão. A entrega sob demanda, a desativação e as restrições de cliente continuam valendo. O servidor recebe as revisões no ciclo de quem editou. Os outros computadores as recebem no próximo ciclo de cada um.
+
+Para acompanhar também um checkout Git do OMP-Skills, defina `omp_skills_dir` com o caminho absoluto em `[sync]` e reinicie o daemon. O monitor lê `catalogo.json`, as skills cadastradas e seus arquivos auxiliares. Alterações em arquivos rastreados dispensam commit. Para arquivos novos, use `git add` nos arquivos da skill. Enquanto houver arquivo não rastreado ou link simbólico na pasta, o monitor adia a importação dessa skill. A remoção da pasta não apaga a skill do Vault.
+
+Use `skill-meister sync --apply` para antecipar um ciclo e `skill-meister apply --dry-run` para conferir os links. Em conflito entre máquinas, consulte `skill-meister conflicts`. Se o checkout e o Vault mudaram separadamente, o daemon preserva os dois e registra a divergência no log. Concilie os arquivos das duas pastas para restabelecer uma base comum. A sincronização não escreve no checkout Git. Uma sessão já aberta pode exigir recarga para reler o catálogo.

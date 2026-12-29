@@ -16,6 +16,7 @@ use sm_core::model::{
     Origin, OutcomeRecord, OutcomeResult, ProjectProfile, PromptJudgeMode, SkillDelivery,
     Visibility, hash_project_path, now_rfc3339, short_sha256,
 };
+use sm_harnesses::materialize::managed_skill_plan;
 use sm_harnesses::{
     apply_plan, apply_project_profile, backfill_transcripts, build_apply_plan,
     clean_project_profile, detect_installed_harnesses, format_prompt_hook_output,
@@ -31,6 +32,7 @@ use sm_sync::{
     SyncClient, drain_spool_to_local, install_service, resolve_conflict, service_status,
     sync_vault_with_server, uninstall_service,
 };
+use sm_vault::omp_import::refresh_skills;
 use sm_vault::{GitHubSpec, Vault, check_upstream, import_github_repo, import_omp_skills};
 use sm_web::{AppState, build_router};
 use tracing::info;
@@ -686,17 +688,8 @@ async fn main() -> Result<()> {
                         let _ = drain_spool_to_local(&cfg.spool_dir(), &store, client.as_ref()).await;
                     }
                     _ = sync_tick.tick() => {
-                        if let Ok(Some(client)) = SyncClient::from_config(&cfg) {
-                            match sync_vault_with_server(&vault, &store, &client, &cfg, &home).await {
-                                Ok(rep) if rep.pulled > 0 => {
-                                    let harnesses = detect_installed_harnesses(&home);
-                                    if let Ok(plan) = build_apply_plan(&vault, &home, &harnesses, None) {
-                                        let _ = apply_plan(&plan, &cfg.backups_dir());
-                                    }
-                                }
-                                Ok(_) => {}
-                                Err(e) => tracing::warn!("sync failed: {e}"),
-                            }
+                        if let Err(e) = daemon_cycle(&vault, &store, &cfg, &home).await {
+                            tracing::warn!("skill reconciliation failed: {e}");
                         }
                     }
                     _ = judge_tick.tick() => {
@@ -714,7 +707,12 @@ async fn main() -> Result<()> {
         Cmd::Sync { apply } => {
             let vault = Vault::open_or_init(cfg.effective_vault_dir())?;
             let store = Store::open(&cfg.db_path())?;
+            let _lock = lock_refresh(&vault)?;
+            refresh_local(&vault, &store, &cfg)?;
             let Some(client) = SyncClient::from_config(&cfg)? else {
+                if apply {
+                    repair_skills(&vault, &cfg, &home)?;
+                }
                 let drained = drain_spool_to_local(&cfg.spool_dir(), &store, None).await?;
                 println!(
                     "Standalone mode (no remote server configured). Drained {drained} spool events locally."
@@ -722,7 +720,9 @@ async fn main() -> Result<()> {
                 return Ok(());
             };
             let report = sync_vault_with_server(&vault, &store, &client, &cfg, &home).await?;
-            if apply && report.pulled > 0 {
+            if apply && report.pulled == 0 {
+                repair_skills(&vault, &cfg, &home)?;
+            } else if apply {
                 let harnesses = detect_installed_harnesses(&home);
                 let plan = build_apply_plan(&vault, &home, &harnesses, None)?;
                 let _ = apply_plan(&plan, &cfg.backups_dir())?;
@@ -1566,6 +1566,58 @@ async fn main() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn lock_refresh(vault: &Vault) -> Result<std::fs::File> {
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(vault.root().join(".git/skill-refresh.lock"))?;
+    lock.try_lock().context("a skill sync is already running")?;
+    Ok(lock)
+}
+
+fn refresh_local(vault: &Vault, store: &Store, cfg: &AppConfig) -> Result<()> {
+    let state = cfg.effective_data_dir().join("omp-skill-bases.json");
+    let changed = refresh_skills(
+        vault,
+        cfg.sync.omp_skills_dir.as_deref(),
+        &state,
+        &cfg.machine_name,
+    )?;
+    for meta in changed {
+        store.upsert_artifact_from_vault(vault, &meta)?;
+        info!("refreshed skill {} rev {}", meta.id, meta.revision);
+    }
+    Ok(())
+}
+
+fn repair_skills(vault: &Vault, cfg: &AppConfig, home: &std::path::Path) -> Result<()> {
+    let plan = managed_skill_plan(vault, home, &detect_installed_harnesses(home))?;
+    apply_plan(&plan, &cfg.backups_dir())?;
+    Ok(())
+}
+
+async fn daemon_cycle(
+    vault: &Vault,
+    store: &Store,
+    cfg: &AppConfig,
+    home: &std::path::Path,
+) -> Result<()> {
+    // Reconcile direct edits before comparing revisions, even without a server.
+    let _lock = lock_refresh(vault)?;
+    let refresh = refresh_local(vault, store, cfg);
+    repair_skills(vault, cfg, home)?;
+    refresh?;
+    if let Some(client) = SyncClient::from_config(cfg)? {
+        let report = sync_vault_with_server(vault, store, &client, cfg, home).await?;
+        if report.pulled > 0 || report.tombstones > 0 {
+            let plan = build_apply_plan(vault, home, &detect_installed_harnesses(home), None)?;
+            apply_plan(&plan, &cfg.backups_dir())?;
+        }
+    }
     Ok(())
 }
 

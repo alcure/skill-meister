@@ -13,7 +13,8 @@ use sm_core::model::{
 };
 use sm_harnesses::{detect_installed_harnesses, read_spool_batch, remove_spool_files};
 use sm_store::Store;
-use sm_vault::Vault;
+use sm_vault::omp_import::{acknowledge, pending_parent};
+use sm_vault::{Vault, compute_bundle_hash};
 use uuid::Uuid;
 
 use crate::SyncError;
@@ -438,6 +439,16 @@ pub async fn drain_spool_to_local(
     Ok(total)
 }
 
+// Editors and other front ends can save while network requests are in flight.
+fn unchanged(vault: &Vault, entry: &ManifestEntry) -> bool {
+    entry.kind != ArtifactKind::Skill
+        || (vault
+            .load_meta(entry.kind, &entry.id)
+            .is_ok_and(|m| m.revision == entry.revision && m.content_hash == entry.content_hash)
+            && compute_bundle_hash(&vault.bundle_dir(entry.kind, &entry.id))
+                .is_ok_and(|hash| hash == entry.content_hash))
+}
+
 /// Executes a full bidirectional sync between local `vault`/`store` and remote `client`.
 ///
 /// # Errors
@@ -467,19 +478,49 @@ pub async fn sync_vault_with_server(
         .map(|e| ((e.kind, e.id.clone()), e))
         .collect();
 
+    let conflicts = store.list_conflicts(true)?;
     let mut to_push = Vec::new();
     let mut to_pull = Vec::new();
 
     for (key, local) in &local_map {
+        if key.0 == ArtifactKind::Skill
+            && conflicts.iter().any(|c| {
+                c.conflict_kind == ConflictKind::SyncDivergence
+                    && c.artifact_kind == key.0
+                    && c.artifact_id == key.1
+            })
+        {
+            report.conflicts += 1;
+            continue;
+        }
         match remote_map.get(key) {
             None => to_push.push(key.clone()),
             Some(remote) => {
                 if local.content_hash == remote.content_hash && local.revision == remote.revision {
+                    if key.0 == ArtifactKind::Skill && pending_parent(vault, &key.1)?.is_some() {
+                        acknowledge(vault, &key.1)?;
+                    }
                     continue;
                 }
-                if local.base_revision >= remote.revision && local.revision > remote.revision {
+                if !unchanged(vault, local) {
+                    continue;
+                }
+                let parent = if key.0 == ArtifactKind::Skill {
+                    pending_parent(vault, &key.1)?
+                } else {
+                    None
+                };
+                let concurrent = parent.as_ref().is_some_and(|(rev, hash)| {
+                    *rev != remote.revision || *hash != remote.content_hash
+                });
+                if !concurrent
+                    && local.base_revision >= remote.revision
+                    && local.revision > remote.revision
+                {
                     to_push.push(key.clone());
-                } else if remote.base_revision >= local.revision && remote.revision > local.revision
+                } else if parent.is_none()
+                    && remote.base_revision >= local.revision
+                    && remote.revision > local.revision
                 {
                     to_pull.push(ArtifactKey {
                         kind: key.0,
@@ -537,8 +578,16 @@ pub async fn sync_vault_with_server(
     let mut pending = Vec::new();
     let mut pending_bytes = 0usize;
     for (kind, id) in &to_push {
-        let meta = vault.load_meta(*kind, id)?;
+        let mut meta = vault.load_meta(*kind, id)?;
         let payload_b64 = vault.pack_artifact_b64(*kind, id)?;
+        if !unchanged(vault, local_map[&(*kind, id.clone())]) {
+            continue;
+        }
+        if *kind == ArtifactKind::Skill
+            && let Some((rev, _)) = pending_parent(vault, id)?
+        {
+            meta.base_revision = rev;
+        }
         let est_bytes = payload_b64.len() + 1024;
         if !pending.is_empty() && (pending.len() >= 10 || pending_bytes + est_bytes > 1_500_000) {
             let push_resp = client
@@ -581,6 +630,14 @@ pub async fn sync_vault_with_server(
         report.conflicts += push_resp.conflicts;
     }
 
+    if report.conflicts == 0 {
+        for key in &to_push {
+            if key.0 == ArtifactKind::Skill && unchanged(vault, local_map[key]) {
+                acknowledge(vault, &key.1)?;
+            }
+        }
+    }
+
     if !to_pull.is_empty() {
         for chunk in to_pull.chunks(25) {
             let pull_resp = client
@@ -589,6 +646,16 @@ pub async fn sync_vault_with_server(
                 })
                 .await?;
             for bundle in pull_resp.bundles {
+                if bundle.meta.kind == ArtifactKind::Skill {
+                    let key = (bundle.meta.kind, bundle.meta.id.clone());
+                    if let Some(local) = local_map.get(&key) {
+                        if !unchanged(vault, local) {
+                            continue;
+                        }
+                    } else if vault.bundle_dir(key.0, &key.1).exists() {
+                        continue;
+                    }
+                }
                 let stored = vault.apply_packed_artifact(
                     bundle.meta,
                     &bundle.payload_b64,
@@ -728,6 +795,9 @@ pub fn resolve_conflict(
                 )?;
                 store.upsert_artifact_from_vault(vault, &saved)?;
             }
+            if c.artifact_kind == ArtifactKind::Skill {
+                acknowledge(vault, &c.artifact_id)?;
+            }
             store.set_conflict_status(conflict_id, "resolved_local")?;
         }
         "accept_remote" => {
@@ -771,6 +841,9 @@ pub fn resolve_conflict(
                     &format!("resolve conflict accept_remote {}", c.artifact_id),
                 )?;
                 store.upsert_artifact_from_vault(vault, &saved)?;
+            }
+            if c.artifact_kind == ArtifactKind::Skill {
+                acknowledge(vault, &c.artifact_id)?;
             }
             store.set_conflict_status(conflict_id, "resolved_remote")?;
         }

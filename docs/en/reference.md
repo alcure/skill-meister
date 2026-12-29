@@ -214,6 +214,7 @@ machine_name = "my-workstation"
 # data_dir = "/custom/data"    # default: ~/.local/share/skill-meister
 
 [sync]
+# omp_skills_dir = "/home/user/OMP-Skills"
 server_url = "https://<your-vps>.ts.net:8445"
 # token_file = "/path/to/auth-token"  # default: <data_dir>/auth-token
 drain_interval_secs = 15
@@ -229,3 +230,11 @@ enable_mcp = false
 hash_project_paths = true
 cold_days = 30
 ```
+
+### Automatic skill updates
+
+On each sync cycle the daemon detects edits inside Vault bundles, including edits through client links. It updates the index and repairs native skill links even offline. On-demand delivery, disabled skills and client restrictions remain in effect. Other machines receive revisions on their next cycle after the editing machine syncs.
+
+To watch an OMP-Skills Git checkout too, set the absolute `omp_skills_dir` path under `[sync]` and restart the daemon. The watcher reads `catalogo.json`, registered skills and their bundled files. Tracked edits need no commit. Stage new skill files with `git add`. Untracked files or symlinks in a skill directory defer its import. Removing a source directory never deletes a Vault skill.
+
+Run `skill-meister sync --apply` for an immediate cycle and `skill-meister apply --dry-run` to check links. Use `skill-meister conflicts` for concurrent edits across machines. If the checkout and Vault changed separately, the daemon keeps both and logs the divergence. Reconcile the two folders to establish a common base again. Sync never writes back to the checkout. Running sessions may need a reload to discover changes.
