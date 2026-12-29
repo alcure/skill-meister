@@ -14,3 +14,6 @@ auth-token
 *.db
 .env
 __pycache__/
+.looper/
+.ui-polish/
+.dev-ui.log
