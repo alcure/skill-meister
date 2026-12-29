@@ -195,7 +195,9 @@ fn properties_dialog(
     let meta = &row.meta;
     let selected = |value| if value { " selected" } else { "" };
     let checked = |value| if value { " checked" } else { "" };
-    let clients = HarnessId::ALL
+    let mut tools = HarnessId::ALL.to_vec();
+    tools.sort_by_key(|h| h.label().to_ascii_lowercase());
+    let clients = tools
         .iter()
         .map(|h| {
             format!(
@@ -225,6 +227,7 @@ fn properties_dialog(
             esc(&i18n.t("nav-groups"))
         )
     };
+    let license_hint = tr(lang, "Not specified", "Não informada");
     let artifact = esc(&meta.id);
     let last_use = row
         .last_use
@@ -264,7 +267,7 @@ fn properties_dialog(
       </div>
       <div>
         <label class="field-label" for="sm-license">{}</label>
-        <input type="text" id="sm-license" placeholder="MIT" name="license" value="{}">
+        <input type="text" id="sm-license" placeholder="{license_hint}" name="license" value="{}">
       </div>
     </div>
     <fieldset><legend>{}</legend><div class="checks">{clients}</div></fieldset>

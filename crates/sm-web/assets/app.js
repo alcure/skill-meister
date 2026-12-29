@@ -83,7 +83,7 @@
         navToggle.focus();
       }
     }
-    if (event.key === "/" && !event.target.closest("input, textarea, select, [contenteditable], dialog")) {
+    if (event.key === "/" && !event.target.closest("input:not([type=checkbox], [type=radio]), textarea, select, [contenteditable], dialog")) {
       const search = document.querySelector("main .search-box input");
       if (search) {
         event.preventDefault();

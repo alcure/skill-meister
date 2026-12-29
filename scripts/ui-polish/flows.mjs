@@ -127,6 +127,13 @@ try {
     await el('.sm-row-check').first().check();
     assert.ok(await el('#sm-select-all').evaluate(e => e.indeterminate));
     assert.ok(await el('#sm-bulk-form').isVisible());
+    await page.keyboard.press('/');
+    assert.equal(await page.evaluate(() => document.activeElement.name), 'q');
+    if (mobile) {
+      await el('.filter-switch').tap();
+      assert.ok(await el('#catalog-options select[name=group]').isVisible());
+      await el('.filter-switch').tap();
+    }
     const action = el('#sm-bulk-form select[name=action]');
     await action.selectOption('add_group');
     assert.ok(await el('select[name=group_id]').isVisible());

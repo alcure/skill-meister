@@ -86,7 +86,7 @@
   #catalog-options .compact-status { grid-column: 1/-1; display: block; }
   #catalog-options span { display: block; font-size: var(--text-sm); margin-block: 4px; }
   .apply-filters { display: inline-flex; grid-column: 1/-1; }
-  .container:has(.bulk-bar:not([hidden])) :is(.catalog-filters, .catalog-tabs) { display: none; }
+  .container:has(.bulk-bar:not([hidden])) .catalog-tabs { display: none; }
   .catalog-tabs { border: 0; margin: 8px 0 0; justify-content: end; }
   .catalog-tabs .clear-filter { padding: 6px 0; }
   .bulk-bar { display: grid; grid-template-columns: 1fr auto; gap: 4px 8px; padding: 8px 12px 12px; }

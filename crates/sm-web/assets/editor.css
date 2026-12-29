@@ -192,7 +192,7 @@
   color: var(--text);
   background: var(--surface);
 }
-.editor-dialog::backdrop { background: rgb(9 20 18 / 38%); }
+.editor-dialog::backdrop { background: light-dark(#09141263, #030605b8); }
 #sm-new-file { width: min(420px, 100% - 32px); }
 .editor-dialog-head { margin-bottom: 12px; }
 .editor-dialog-head h2 { margin: 0; }
@@ -202,7 +202,10 @@
 .editor-meta p > span + span::before { content: "·"; margin-right: 8px; }
 .editor-meta p { display: flex; flex-wrap: wrap; gap: 0 8px; margin: 0; font-size: var(--text-sm); }
 .editor-dialog .checks { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 16px; }
-.editor-dialog .checks label { min-width: 0; overflow-wrap: anywhere; }
+.editor-dialog .checks label { min-width: 0; overflow-wrap: anywhere; min-height: 36px; }
+@media (pointer: coarse) and (min-width: 641px) {
+  .editor-dialog .checks label { min-height: 44px; }
+}
 .editor-dialog fieldset { padding: 0; border: 0; margin: 16px 0; min-width: 0; }
 .editor-dialog legend { padding: 0; margin-bottom: 8px; font-size: var(--text-sm); font-weight: 600; }
 .editor-dialog form > .btn { margin-top: 16px; }
@@ -252,7 +255,7 @@
   .editor-dialog .dialog-actions .btn { padding-inline: 16px; }
   .editor-dialog .field-grid { gap: 12px; }
   .editor-dialog .checks { grid-template-columns: repeat(2, minmax(0,1fr)); gap: 2px 12px; }
-  .editor-dialog .checks label { min-height: 36px; }
+  .editor-dialog .checks label { min-height: 40px; }
   .find-bar:has(#sm-find-status:not(:empty)) { flex-wrap: wrap; height: auto; }
   #sm-find-status:not(:empty) { order: 3; width: 100%; padding: 0 4px 4px; }
   #sm-gutter, #sm-editor { padding-inline: 8px; }
