@@ -1,0 +1,183 @@
+// Acceptance checks against the disposable server. Only /preview reaches the server via POST.
+import assert from 'node:assert/strict';
+import { BASE, LOGIN, IS_WRITE, SETUP } from './config.mjs';
+import { playwright } from './lib.mjs';
+
+const browser = await playwright().chromium.launch(
+  process.env.CHROMIUM_PATH ? {executablePath: process.env.CHROMIUM_PATH} : {}
+);
+try {
+  for (const [width, height, lang, colorScheme] of [[1440,900,'pt-BR','light'], [390,844,'en','dark']]) {
+    const context = await browser.newContext({
+      baseURL: BASE, viewport: {width,height}, hasTouch: width < 500, colorScheme, locale: lang, reducedMotion: 'reduce',
+    });
+    await LOGIN(context);
+    await context.addCookies([{name: 'sm_lang', value: lang, url: BASE}]);
+    const page = await context.newPage();
+    page.setDefaultTimeout(4500);
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.route('**/*', route => {
+      if (!IS_WRITE(route.request())) return route.fallback();
+      errors.push('Unexpected write');
+      return route.abort();
+    });
+    await SETUP(page);
+    const el = selector => page.locator(selector);
+    const click = selector => el(selector).click();
+    const checkWidth = async () =>
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), page.url());
+    const go = async path => {
+      assert.equal((await page.goto(path)).status(), 200);
+      assert.equal(await el('html').getAttribute('lang'), lang);
+      await checkWidth();
+    };
+    const mobile = width < 970;
+    await go('/');
+    if (mobile) await click('.nav-toggle');
+    await click('#sm-theme-toggle');
+    const chosen = colorScheme === 'dark' ? 'light' : 'dark';
+    assert.equal(await el('html').getAttribute('data-theme'), chosen);
+    const menu = el('.nav-section').first();
+    await menu.locator('summary').click();
+    assert.ok(await menu.locator('a[href="/projects"]').isVisible());
+    const system = el('.nav-section').last();
+    if (mobile) await system.locator('summary').tap();
+    else await system.locator('summary').click();
+    assert.ok(await system.locator('a[href="/machines"]').isVisible());
+    assert.equal(await menu.evaluate(m => m.open), false);
+    await page.keyboard.press('Escape');
+    assert.equal(await system.evaluate(m => m.open), false);
+    if (mobile) await page.keyboard.press('Escape');
+    await page.keyboard.press('/');
+    assert.equal(await page.evaluate(() => document.activeElement.name), 'q');
+    await page.keyboard.type('revisar-codigo');
+    await page.keyboard.press('Enter');
+    await page.waitForURL('**/catalog?q=revisar-codigo');
+    assert.equal(await el('.sm-row-check').count(), 1);
+    assert.equal(await el('html').getAttribute('data-theme'), chosen);
+    await click('.catalog-table .item a');
+    await page.waitForURL('**/artifact/skill/revisar-codigo');
+    await el('#sm-preview h1').first().waitFor();
+    await click('[data-dialog="sm-properties"]');
+    assert.ok(await el('#sm-properties').isVisible());
+    await checkWidth();
+    await page.keyboard.press('Escape');
+    await click('.file-menu summary');
+    await click('[data-dialog="sm-new-file"]');
+    await click('#sm-new-file [data-close-dialog]');
+    assert.ok(await el('.file-menu summary').evaluate(e => document.activeElement === e));
+    const draft = '# Rascunho\n\n**Teste de edição**';
+    await el('#sm-editor').fill(draft);
+    await el('#sm-preview strong').waitFor();
+    await el('#sm-editor').press('Control+f');
+    await el('#sm-find-input').fill('edição');
+    await page.keyboard.press('Enter');
+    assert.equal(await el('#sm-editor').evaluate(e => e.value.slice(e.selectionStart, e.selectionEnd)), 'edição');
+    await page.keyboard.press('Escape');
+
+    // Simulate a successful status toggle without mutating the fixture.
+    const article = await page.content();
+    await page.route('**/artifact/skill/revisar-codigo/toggle', route =>
+      route.fulfill({contentType:'text/html', body:article.replace('id="sm-artifact-state"', 'id="sm-artifact-state" data-updated')}));
+    await click('#sm-artifact-state summary');
+    await click('#sm-artifact-state form[action$="/toggle"] button');
+    await el('#sm-artifact-state[data-updated]').waitFor();
+    assert.equal(await el('#sm-editor').inputValue(), draft);
+    await el('#sm-editor').fill('# Segunda edição');
+    await el('#sm-preview h1').filter({hasText:'Segunda edição'}).waitFor();
+
+    const exitWarning = page.waitForEvent('dialog');
+    page.once('dialog', dialog => dialog.accept());
+    await go('/catalog');
+    assert.equal((await exitWarning).type(), 'beforeunload');
+    assert.equal(await el('#sm-bulk-form').isVisible(), false);
+    if (mobile) await el('.mobile-sort select').selectOption('2:asc');
+    else await el('th:nth-child(3) button').press('Enter');
+    const states = await el('tbody td:nth-child(3)').evaluateAll(cells => cells.map(c => c.dataset.sortValue));
+    assert.deepEqual([...new Set(states)], ['1','2','3']);
+    if (mobile) {
+      await el('.mobile-sort select').selectOption('5:desc');
+    } else {
+      const sort = el('th:nth-child(6) button');
+      await sort.press('Enter');
+      await sort.press('Enter');
+    }
+    const first = el('.catalog-table .item a').first();
+    assert.equal(await first.textContent(), 'revisar-codigo');
+    await page.reload();
+    assert.equal(await first.textContent(), 'revisar-codigo');
+    await el('.sm-row-check').first().check();
+    assert.ok(await el('#sm-select-all').evaluate(e => e.indeterminate));
+    assert.ok(await el('#sm-bulk-form').isVisible());
+    const action = el('#sm-bulk-form select[name=action]');
+    await action.selectOption('add_group');
+    assert.ok(await el('select[name=group_id]').isVisible());
+    await checkWidth();
+    await action.selectOption('on_demand');
+    assert.ok(await el('select[name=group_id]').isHidden());
+    const catalog = await (await context.request.get('/catalog')).text();
+    let sent;
+    await page.route('**/catalog/bulk', route => {
+      sent = new URLSearchParams(route.request().postData());
+      return route.fulfill({contentType:'text/html', body:catalog});
+    });
+    await click('#sm-bulk-form [type=submit]');
+    await el('#sm-bulk-form').waitFor({state:'hidden'});
+    assert.equal(sent.get('action'), 'on_demand');
+    assert.deepEqual(sent.getAll('ids'), ['skill:revisar-codigo']);
+    await el('#sm-select-all').check();
+    assert.equal(await el('.sm-row-check:checked').count(), await el('.sm-row-check').count());
+    await click('[data-clear-selection]');
+    assert.equal(await el('.sm-row-check:checked').count(), 0);
+    await el('.action-menu summary').last().click();
+    await checkWidth();
+    await page.keyboard.press('Escape');
+    const phrase = 'à + b & c #1';
+    await go('/catalog?q=' + encodeURIComponent(phrase));
+    assert.ok(await el('.empty-results').isVisible());
+    const href = await el('.catalog-tabs a').nth(1).getAttribute('href');
+    assert.equal(new URL(href, BASE).searchParams.get('q'), phrase);
+    await click('.empty-results a');
+    await page.waitForURL('**/catalog');
+    await go('/import');
+    await el('.source-switch label').last().click();
+    assert.ok(await el('[action="/import/new"]').isVisible());
+    assert.ok(await el('[action="/import/github"]').isHidden());
+    await checkWidth();
+    await go('/groups');
+    await click('[data-dialog="org-new-group"]');
+    await checkWidth();
+    await el('#org-new-group [data-close-dialog]').first().click();
+    await go('/projects');
+    await el('.org-edit').last().click();
+    assert.ok(await el('dialog[open] [name=id]').evaluate(input => input.readOnly && input.value.length > 0));
+    await checkWidth();
+    await page.keyboard.press('Escape');
+    await go('/judge');
+    await click('[data-dialog="org-settings"]');
+    const backend = el('[name=backend]');
+    const acp = el('[name=acp_harness]');
+    const previous = await acp.inputValue();
+    await backend.selectOption('http');
+    assert.ok(await acp.isHidden());
+    assert.ok(await el('[name=http_base_url]').isVisible());
+    assert.equal(await el('.org-settings').evaluate(f => new FormData(f).get('acp_harness')), previous);
+    await backend.selectOption('acp');
+    assert.ok(await acp.isVisible());
+    assert.equal(await acp.inputValue(), previous);
+    await checkWidth();
+    await page.keyboard.press('Escape');
+    await go('/machines');
+    await click('[data-dialog="create-token"]');
+    await checkWidth();
+    await page.keyboard.press('Escape');
+    await go('/sync-log?skill=nao-encontrada');
+    assert.ok(await el('.access-empty').isVisible());
+    assert.deepEqual(errors, []);
+    await context.close();
+    console.log('ok', lang, width, 'navigation, search, sorting, selection, actions, editing and dialogs');
+  }
+} finally {
+  await browser.close();
+}

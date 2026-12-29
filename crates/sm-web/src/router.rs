@@ -30,8 +30,18 @@ use sm_vault::{GitHubSpec, Vault, check_upstream, import_github_repo};
 
 use crate::views;
 
-const STYLE_CSS: &str = include_str!("../assets/style.css");
-const EDITOR_JS: &str = include_str!("../assets/editor.js");
+const STYLE_CSS: &str = concat!(
+    include_str!("../assets/style.css"),
+    include_str!("../assets/catalog.css"),
+    include_str!("../assets/overview.css"),
+    include_str!("../assets/editor.css"),
+    include_str!("../assets/organization.css"),
+    include_str!("../assets/access.css"),
+);
+const EDITOR_JS: &str = concat!(
+    include_str!("../assets/app.js"),
+    include_str!("../assets/editor.js"),
+);
 const ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/skill-meister-128.png");
 const SESSION_COOKIE: &str = "sm_session";
 const LANG_COOKIE: &str = "sm_lang";
@@ -380,7 +390,14 @@ async fn login_post(
             }
             sec_headers(resp)
         }
-        _ => html_resp(views::login_page(&i18n, Some("Invalid or revoked token"))),
+        _ => html_resp(views::login_page(
+            &i18n,
+            Some(views::tr(
+                i18n.lang(),
+                "Invalid or revoked token.",
+                "Token inválido ou revogado.",
+            )),
+        )),
     }
 }
 
@@ -648,10 +665,13 @@ async fn advisor_apply_unused(State(state): State<AppState>, headers: HeaderMap)
             moved += 1;
         }
     }
-    Redirect::to(&format!(
-        "/advisor?notice=Moved+{moved}+unused+skills+to+on-demand"
-    ))
-    .into_response()
+    let msg = match (i18n_for(&state, &headers).lang(), moved) {
+        (Lang::PtBr, 1) => "1 skill movida para sob demanda.".to_owned(),
+        (Lang::PtBr, _) => format!("{moved} skills movidas para sob demanda."),
+        (Lang::En, 1) => "Moved 1 skill to on demand.".to_owned(),
+        (Lang::En, _) => format!("Moved {moved} skills to on demand."),
+    };
+    Redirect::to(&format!("/advisor?notice={}", views::url_part(&msg))).into_response()
 }
 
 async fn groups_get(
@@ -819,6 +839,16 @@ async fn projects_get(
     ))
 }
 
+// CLI profile IDs can contain uppercase letters, underscores or dots. Only
+// normalize a new identifier. The editor submits an existing key unchanged.
+fn profile_id(value: &str, profiles: &[ProjectProfile]) -> String {
+    if profiles.iter().any(|p| p.id == value) {
+        value.to_owned()
+    } else {
+        slugify(value)
+    }
+}
+
 async fn projects_save(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -841,7 +871,7 @@ async fn projects_save(
     let mut sensitive = false;
     for (k, v) in pairs {
         match k.as_str() {
-            "id" => id = slugify(&v),
+            "id" => id = v,
             "name" => name = v.trim().to_owned(),
             "description" => description = v.trim().to_owned(),
             "path_patterns" => path_patterns = split_csv(&v),
@@ -852,13 +882,10 @@ async fn projects_save(
             _ => {}
         }
     }
+    let profiles = state.vault.list_projects().unwrap_or_default();
+    let id = profile_id(&id, &profiles);
     if !id.is_empty() {
-        let existing = state
-            .vault
-            .list_projects()
-            .unwrap_or_default()
-            .into_iter()
-            .find(|p| p.id == id);
+        let existing = profiles.into_iter().find(|p| p.id == id);
         let hashes = existing.map(|e| e.project_hashes).unwrap_or_default();
         let _ = state.vault.upsert_project(
             ProjectProfile {
@@ -1241,8 +1268,9 @@ async fn artifact_save(
         let _ = state.store.upsert_artifact_from_vault(&state.vault, &meta);
     }
     Redirect::to(&format!(
-        "/artifact/{kind_s}/{id}?file={}&saved=1",
-        form.file
+        "/artifact/{kind_s}/{}?file={}&saved=1",
+        views::url_part(&id),
+        views::url_part(&form.file)
     ))
     .into_response()
 }
@@ -1273,7 +1301,12 @@ async fn artifact_new_file(
     {
         let _ = state.store.upsert_artifact_from_vault(&state.vault, &meta);
     }
-    Redirect::to(&format!("/artifact/{kind_s}/{id}?file={}", form.file)).into_response()
+    Redirect::to(&format!(
+        "/artifact/{kind_s}/{}?file={}",
+        views::url_part(&id),
+        views::url_part(&form.file)
+    ))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1302,7 +1335,11 @@ async fn artifact_rollback(
     {
         let _ = state.store.upsert_artifact_from_vault(&state.vault, &meta);
     }
-    Redirect::to(&format!("/artifact/{kind_s}/{id}?saved=1")).into_response()
+    Redirect::to(&format!(
+        "/artifact/{kind_s}/{}?saved=1",
+        views::url_part(&id)
+    ))
+    .into_response()
 }
 
 async fn artifact_delivery(
@@ -1462,7 +1499,11 @@ async fn artifact_meta_save(
             }
         }
     }
-    Redirect::to(&format!("/artifact/{kind_s}/{id}?saved=1")).into_response()
+    Redirect::to(&format!(
+        "/artifact/{kind_s}/{}?saved=1",
+        views::url_part(&id)
+    ))
+    .into_response()
 }
 
 fn form_urlencoded_parse(raw: &[u8]) -> Vec<(String, String)> {
@@ -1553,6 +1594,7 @@ async fn import_github_post(
     if let Err(r) = require_same_origin(&headers) {
         return r;
     }
+    let l = i18n_for(&state, &headers).lang();
     let msg = match GitHubSpec::parse(&form.url) {
         Ok(spec) => match import_github_repo(
             &state.vault,
@@ -1569,14 +1611,20 @@ async fn import_github_post(
                 for m in &list {
                     let _ = state.store.upsert_artifact_from_vault(&state.vault, m);
                 }
-                format!("Imported {} skill(s).", list.len())
+                format!(
+                    "{} {}",
+                    views::tr(l, "Skills imported", "Skills importadas"),
+                    list.len()
+                )
             }
-            Err(e) => format!("Import failed: {e}"),
+            Err(e) => format!(
+                "{} {e}",
+                views::tr(l, "Import failed.", "Falha ao importar.")
+            ),
         },
-        Err(e) => format!("Invalid URL: {e}"),
+        Err(e) => format!("{} {e}", views::tr(l, "Invalid URL.", "URL inválida.")),
     };
-    let i18n = i18n_for(&state, &headers);
-    html_resp(views::import_page(&i18n, Some(&msg)))
+    html_resp(views::import_page(&I18n::new(l), Some(&msg)))
 }
 
 #[derive(Deserialize)]
@@ -1647,7 +1695,12 @@ async fn import_new_post(
     {
         let _ = state.store.upsert_artifact_from_vault(&state.vault, &saved);
     }
-    Redirect::to(&format!("/artifact/{}/{}", kind.as_str(), id)).into_response()
+    Redirect::to(&format!(
+        "/artifact/{}/{}",
+        kind.as_str(),
+        views::url_part(&id)
+    ))
+    .into_response()
 }
 
 async fn conflicts_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -2186,6 +2239,16 @@ mod tests {
     use tempfile::TempDir;
     use tower::ServiceExt;
 
+    #[test]
+    fn edits_preserve_cli_project_identifiers() {
+        let profile: ProjectProfile = serde_json::from_value(json!({
+            "id": "My_App.v2", "name": "Project", "project_hashes": ["test"]
+        }))
+        .unwrap();
+        assert_eq!(profile_id("My_App.v2", &[profile]), "My_App.v2");
+        assert_eq!(profile_id("New App", &[]), "new-app");
+    }
+
     #[tokio::test]
     async fn web_auth_gate_and_new_routes_render_both_locales() {
         let dir = TempDir::new().unwrap();
@@ -2283,6 +2346,10 @@ mod tests {
                 "/",
                 "/catalog",
                 "/advisor",
+                "/login",
+                "/recover",
+                "/import",
+                "/conflicts",
                 "/groups",
                 "/projects",
                 "/judge",

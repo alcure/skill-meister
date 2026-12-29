@@ -9,6 +9,8 @@ bash scripts/ui-polish/thread.sh prep 49541
 node scripts/ui-polish/cobertura.mjs
 bash scripts/ui-polish/rodada.sh catalogo r0 '^1'
 bash scripts/ui-polish/validar.sh --testes web
+. scripts/ui-polish/config.sh
+UI_BASE_URL="$(bash scripts/ui-polish/thread.sh url)" node scripts/ui-polish/flows.mjs
 ```
 
 O preparo cria um ambiente privado em `.ui-polish/harness`. A trava confere os caminhos de configuração, banco e cofre, além da origem do processo. Cada rodada alimenta o cofre fictício, recompila o binário e reinicia apenas a instância de teste quando preciso. Os formulários de escrita ficam bloqueados durante as capturas. A prévia Markdown usa uma requisição de leitura via POST.

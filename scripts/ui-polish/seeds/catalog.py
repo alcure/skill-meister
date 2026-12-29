@@ -169,7 +169,7 @@ def activity(db):
 
     db.execute("""INSERT OR IGNORE INTO conflicts
         (id,conflict_kind,artifact_id,artifact_kind,local_hash,remote_hash,diff_text,created_at,status)
-        VALUES ('demo','sync_divergence','testes-de-api','skill','local','remote',?,?,'open')""",
+        VALUES ('demo','sync_divergence','testes-de-api','skill','a635bc9f13','eb821426c0',?,?,'open')""",
         ("@@ -3,1 +3,1 @@\n- Validar respostas HTTP.\n+ Validar respostas HTTP e paginação.", ago(2)))
     action = dict(index=0, kind="set_delivery", target_id="exportar-csv", summary="Mover para sob demanda",
                   reason="Nenhum uso registrado.", payload={"delivery": "on_demand"})

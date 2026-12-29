@@ -14,23 +14,42 @@ pub(super) fn admin(
     Ok(info)
 }
 
-fn page(i: &I18n, body: String) -> Response {
-    let title = tr(
-        i.lang(),
-        "Admin token recovery",
-        "Recuperação de token de administrador",
-    );
-    let back = tr(i.lang(), "Back to login", "Voltar ao login");
+fn page(i: &I18n, title: &str, (href, back): (&str, &str), body: String) -> Response {
     let lang = i.lang().code();
+    let brand = esc(&i.t("app-name"));
     html_resp(format!(
-        r#"<!doctype html><html lang="{lang}"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{title} | Skill Meister</title><link rel="stylesheet" href="/static/style.css"></head>
-<body><main class="login-shell" style="max-width:510px;margin:5vh auto"><div class="panel">
-<div class="brand mb-12"><img width="24" height="24" src="/static/icon.png" alt="">Skill Meister</div>
-<h1>{title}</h1>{body}<p class="mt-16"><a href="/login">{back}</a></p>
-</div></main><script src="/static/editor.js"></script></body></html>"#
+        r#"<!doctype html>
+<html lang="{lang}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{title} | {brand}</title>
+  <link rel="icon" type="image/png" href="/static/icon.png">
+  <link rel="apple-touch-icon" href="/static/icon.png">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <main class="login-shell">
+    <div class="brand"><img src="/static/icon.png" alt="" width="32" height="32"><span>{brand}</span></div>
+    <h1>{title}</h1>
+    {body}
+    <a class="login-link" href="{href}">{back}</a>
+  </main>
+  <script src="/static/editor.js"></script>
+</body>
+</html>"#
     ))
+}
+
+fn machines_link(lang: Lang) -> (&'static str, &'static str) {
+    (
+        "/machines",
+        tr(lang, "Back to machines", "Voltar a Máquinas"),
+    )
+}
+
+fn login_link(lang: Lang) -> (&'static str, &'static str) {
+    ("/login", tr(lang, "Back to sign in", "Voltar ao login"))
 }
 
 fn fields(lang: Lang, confirm: bool) -> String {
@@ -45,25 +64,45 @@ fn fields(lang: Lang, confirm: bool) -> String {
         "6-digit authenticator code",
         "Código de 6 dígitos do autenticador",
     );
-    let button = if confirm {
-        tr(lang, "Confirm setup", "Confirmar configuração")
+    let (button, warning) = if confirm {
+        (
+            tr(lang, "Confirm setup", "Confirmar configuração"),
+            String::new(),
+        )
     } else {
-        tr(lang, "Issue replacement token", "Emitir novo token")
+        let text = tr(
+            lang,
+            "Issuing a new token invalidates the previous one for every session and client using it.",
+            "Ao emitir um novo token, o anterior perde a validade em todas as sessões e clientes que o utilizam.",
+        );
+        (
+            tr(lang, "Issue new token", "Emitir novo token"),
+            format!(r#"<p class="notice notice-warn">{text}</p>"#),
+        )
     };
     format!(
-        r#"<form class="mt-16" method="post" action="{action}" autocomplete="off">
-<label class="field-label" for="key">{label}</label>
-<input class="mb-12" id="key" name="key" type="password" required maxlength="64" autocomplete="off">
-<label class="field-label" for="code">{otp}</label>
-<input class="mb-12" id="code" name="code" type="text" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" autocomplete="one-time-code" required>
-<button type="submit" class="btn btn-primary">{button}</button></form>"#
+        r#"<form method="post" action="{action}" autocomplete="off">
+  <div>
+    <label class="field-label" for="key">{label}</label>
+    <input id="key" name="key" type="password" required maxlength="64" autocomplete="off">
+  </div>
+  <div>
+    <label class="field-label" for="code">{otp}</label>
+    <input id="code" name="code" type="text" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" autocomplete="one-time-code" required>
+  </div>
+  {warning}
+  <button type="submit" class="btn btn-primary">{button}</button>
+</form>"#
     )
 }
 
 fn secret(lang: Lang, value: &str) -> String {
     let copy = tr(lang, "Copy", "Copiar");
     format!(
-        r#"<div class="snippet mb-12" id="recovery-value" style="overflow-wrap:anywhere">{}</div><button class="btn btn-sm" data-copy-target="recovery-value" type="button">{copy}</button>"#,
+        r#"<div class="login-secret">
+  <div class="snippet" id="recovery-value">{}</div>
+  <button class="btn btn-sm" data-copy-target="recovery-value" type="button">{copy}</button>
+</div>"#,
         esc(value)
     )
 }
@@ -82,32 +121,36 @@ pub(super) async fn settings(
     if active {
         let status = tr(
             l,
-            "Recovery is active. To change authenticators, reset recovery from the server CLI first.",
-            "Recuperação ativa. Para trocar o autenticador, redefina a recuperação pelo terminal do servidor.",
+            "To change authenticators, reset recovery from the server CLI first.",
+            "Para trocar o autenticador, primeiro redefina a recuperação pelo terminal do servidor.",
         );
         return Ok(page(
             &i,
-            format!(
-                r#"<p class="notice">{status}</p><a href="/machines">{}</a>"#,
-                esc(&i.t("nav-machines"))
-            ),
+            tr(l, "Recovery is active", "Recuperação ativa"),
+            machines_link(l),
+            format!(r#"<p class="login-hint muted">{status}</p>"#),
         ));
     }
     let status = tr(
         l,
-        "Set up an authenticator and keep a separate recovery key in your password manager.",
-        "Configure um autenticador e guarde a chave de recuperação separadamente no seu gerenciador de senhas.",
+        "Confirm your token to connect an authenticator. Then save your recovery key separately in a password manager.",
+        "Confirme o token para vincular o autenticador. Depois, guarde a chave de recuperação separadamente no gerenciador de senhas.",
     );
     let label = tr(l, "Current admin token", "Token de administrador atual");
     let button = tr(l, "Set up authenticator", "Configurar autenticador");
     Ok(page(
         &i,
+        tr(l, "Set up recovery", "Ativar recuperação"),
+        machines_link(l),
         format!(
-            r#"<p class="mt-16">{status}</p>
-<form class="mt-16" method="post" action="/machines/recovery">
-<label for="token" class="field-label">{label}</label>
-<input id="token" type="password" name="token" class="mb-12" autocomplete="current-password" required>
-<button type="submit" class="btn btn-primary">{button}</button></form>"#
+            r#"<p class="login-hint muted">{status}</p>
+<form method="post" action="/machines/recovery">
+  <div>
+    <label for="token" class="field-label">{label}</label>
+    <input id="token" type="password" name="token" autocomplete="current-password" required>
+  </div>
+  <button type="submit" class="btn btn-primary">{button}</button>
+</form>"#
         ),
     ))
 }
@@ -134,39 +177,50 @@ pub(super) async fn begin(
     let Some(setup) = setup else {
         return Ok(page(
             &i,
+            tr(l, "Set up recovery", "Ativar recuperação"),
+            machines_link(l),
             format!(
-                r#"<a href="/machines/recovery">{}</a>"#,
+                r#"<p class="notice notice-warn" role="alert">{}</p>
+<a class="btn btn-primary" href="/machines/recovery">{}</a>"#,
                 tr(
                     l,
-                    "Invalid token. Try again.",
-                    "Token inválido. Tente novamente."
-                )
+                    "Invalid admin token.",
+                    "Token de administrador inválido."
+                ),
+                tr(l, "Try again", "Tentar novamente"),
             ),
         ));
     };
     let scan = tr(
         l,
-        "1. Scan in your authenticator app.",
-        "1. Escaneie com o aplicativo autenticador.",
+        "Scan the QR code with your authenticator app.",
+        "Escaneie o código QR com o aplicativo autenticador.",
     );
     let manual = tr(l, "Enter manually", "Configurar manualmente");
     let save = tr(
         l,
-        "2. Save this recovery key separately. It is shown only once.",
-        "2. Guarde esta chave de recuperação separadamente. Ela só aparece uma vez.",
+        "Save this recovery key separately. It will only be shown once.",
+        "Guarde esta chave de recuperação separadamente. Ela só será exibida uma vez.",
     );
     let confirm = tr(
         l,
-        "3. Paste the saved key and enter a code within 10 minutes.",
-        "3. Cole a chave salva e digite um código em até 10 minutos.",
+        "Paste your saved key and enter an authenticator code within 10 minutes.",
+        "Cole a chave salva e digite um código do autenticador em até 10 minutos.",
     );
     Ok(page(
         &i,
+        tr(l, "Set up authenticator", "Configurar autenticador"),
+        machines_link(l),
         format!(
-            r#"<p class="mt-16">{scan}</p>
-<img src="data:image/png;base64,{}" width="208" style="max-width:100%;image-rendering:pixelated" alt="QR TOTP">
-<details><summary>{manual}</summary><code style="overflow-wrap:anywhere">{}</code></details>
-<p class="mt-16">{save}</p>{}<p class="mt-16">{confirm}</p>{}"#,
+            r#"<ol class="login-setup">
+  <li>{scan}
+    <img src="data:image/png;base64,{}" width="208" height="208" alt="QR TOTP">
+    <details><summary>{manual}</summary><code>{}</code></details>
+  </li>
+  <li><p><strong>{save}</strong></p>{}</li>
+  <li>{confirm}</li>
+</ol>
+{}"#,
             setup.qr,
             esc(&setup.manual),
             secret(l, &setup.key),
@@ -191,21 +245,25 @@ pub(super) async fn confirm(
         tracing::info!("admin recovery enabled");
         Ok(page(
             &i,
+            tr(l, "Recovery enabled", "Recuperação ativada"),
+            machines_link(l),
             format!(
-                r#"<p class="notice">{}</p><a href="/machines">{}</a>"#,
+                r#"<p class="notice" role="status">{}</p>"#,
                 tr(
                     l,
-                    "Recovery enabled. Your current token remains valid.",
-                    "Recuperação ativada. Seu token atual continua válido."
+                    "Your current token remains valid.",
+                    "Seu token atual continua válido."
                 ),
-                esc(&i.t("nav-machines"))
             ),
         ))
     } else {
         Ok(page(
             &i,
+            tr(l, "Confirm setup", "Confirmar configuração"),
+            machines_link(l),
             format!(
-                r#"<p class="notice notice-warn">{}</p>{}<a href="/machines/recovery">{}</a>"#,
+                r#"<p class="notice notice-warn" role="alert">{}</p>{}
+<a class="login-link" href="/machines/recovery">{}</a>"#,
                 tr(
                     l,
                     "Check the key and code or restart setup if it expired.",
@@ -220,14 +278,25 @@ pub(super) async fn confirm(
 
 pub(super) async fn form(State(s): State<AppState>, h: HeaderMap) -> Response {
     let i = i18n_for(&s, &h);
+    let l = i.lang();
     let text = tr(
-        i.lang(),
-        "Use your saved key and authenticator. This invalidates the previous admin token in all sessions and clients using it. Without prior setup, contact the server administrator.",
-        "Use a chave salva e o autenticador. O token anterior perde a validade em todas as sessões e clientes que o utilizam. Sem configuração prévia, procure o administrador do servidor.",
+        l,
+        "Use your saved key and authenticator to replace the admin token.",
+        "Use a chave salva e o autenticador para substituir o token de administrador.",
+    );
+    let help = tr(
+        l,
+        "If you haven’t set up recovery, contact the server administrator.",
+        "Se você ainda não configurou a recuperação, procure o administrador do servidor.",
     );
     page(
         &i,
-        format!(r#"<p class="mt-16">{text}</p>{}"#, fields(i.lang(), false)),
+        tr(l, "Recover access", "Recuperar acesso"),
+        login_link(l),
+        format!(
+            r#"<p class="login-hint muted">{text}</p>{}<p class="login-help muted">{help}</p>"#,
+            fields(l, false),
+        ),
     )
 }
 
@@ -249,20 +318,24 @@ pub(super) async fn reset(
     match result {
         Some(token) => Ok(page(
             &i,
+            tr(l, "New admin token", "Novo token de administrador"),
+            login_link(l),
             format!(
-                r#"<p class="mt-16">{}</p>{}"#,
+                r#"<p class="notice notice-warn">{}</p>{}"#,
                 tr(
                     l,
-                    "Save the new token now. It is shown only once. Sign in again using this token.",
-                    "Guarde o novo token agora. Ele só aparece uma vez. Use-o para entrar novamente."
+                    "Save your new token now. It will only be shown once. Use it to sign in again.",
+                    "Guarde o novo token agora. Ele só será exibido uma vez. Use-o para entrar novamente."
                 ),
                 secret(l, &token)
             ),
         )),
         None => Ok(page(
             &i,
+            tr(l, "Recover access", "Recuperar acesso"),
+            login_link(l),
             format!(
-                r#"<p class="notice notice-warn">{}</p>{}"#,
+                r#"<p class="notice notice-warn" role="alert">{}</p>{}"#,
                 tr(
                     l,
                     "Check the key and use a fresh code. After five failures, wait 15 minutes.",

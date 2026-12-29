@@ -6,4 +6,5 @@ export default [
   {id: '33-login', path: '/login'},
   {id: '34-recuperar', path: '/recover'},
   {id: '35-autenticador', path: '/machines/recovery'},
+  {id: '36-novo-token', path: '/machines', act: page => page.locator('[data-dialog="create-token"]').click()},
 ];

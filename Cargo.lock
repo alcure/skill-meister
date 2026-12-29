@@ -2425,6 +2425,7 @@ dependencies = [
  "axum",
  "http",
  "jiff",
+ "percent-encoding",
  "pulldown-cmark",
  "serde",
  "serde_json",

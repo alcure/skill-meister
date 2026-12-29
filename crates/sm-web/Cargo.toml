@@ -9,6 +9,7 @@ license.workspace = true
 axum.workspace = true
 http.workspace = true
 jiff.workspace = true
+percent-encoding.workspace = true
 pulldown-cmark.workspace = true
 serde.workspace = true
 serde_json.workspace = true

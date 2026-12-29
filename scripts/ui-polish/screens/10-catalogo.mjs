@@ -11,4 +11,7 @@ export default [
   {id: '14-consultor', path: '/advisor'},
   {id: '15-editor', path: '/artifact/skill/revisar-codigo'},
   {id: '16-importar', path: '/import'},
+  {id: '17-propriedades', path: '/artifact/skill/revisar-codigo',
+    act: page => page.locator('[data-dialog="sm-properties"]').click()},
+  {id: '18-criar', path: '/import', act: page => page.locator('.source-switch label').last().click()},
 ];
