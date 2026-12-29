@@ -10,7 +10,9 @@
 .artifact-head { margin-bottom: 20px; }
 .artifact-title { flex-wrap: wrap; gap: 4px 16px; }
 .artifact-title h1 { overflow-wrap: anywhere; }
-.artifact-actions { gap: 8px; }
+.artifact-actions { flex: none; gap: 8px; }
+.editor-short-label { display: none; }
+#sm-save:not(.btn-primary) { color: var(--accent); }
 .artifact-state summary, .file-menu summary, .editor-keys summary {
   display: flex;
   align-items: center;
@@ -23,12 +25,20 @@
 .artifact-state summary > svg, .file-menu summary > svg:last-child,
 .editor-keys summary > svg { width: 14px; height: 14px; }
 .split-editor {
-  --panel-height: clamp(380px, calc(100svh - 300px), 880px);
+  --line-height: 1.375rem;
+  --available-height: clamp(380px, 100svh - 274px, 960px);
+  --panel-height: var(--available-height);
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--surface);
+}
+@supports (height: round(down, 100px, 22px)) {
+  .split-editor {
+    /* Align the bottom edge with a source line, after the initial 10px inset. */
+    --panel-height: calc(round(down, var(--available-height) - 10px, var(--line-height)) + 10px);
+  }
 }
 .editor-source, .editor-render { min-width: 0; }
 .editor-render { border-left: 1px solid var(--border); }
@@ -96,7 +106,7 @@
   font-family: var(--mono);
   font-size: var(--text-sm);
   font-variant-ligatures: none;
-  line-height: 1.65;
+  line-height: var(--line-height);
   padding: 10px 12px;
   white-space: pre;
 }
@@ -119,7 +129,13 @@
   background: transparent;
   tab-size: 2;
   overflow-wrap: normal;
+  scroll-padding-inline: 20px;
 }
+#sm-editor:is([data-more-left], [data-more-right]) {
+  mask-image: linear-gradient(to right, var(--left-edge, black), black 20px, black calc(100% - 20px), var(--right-edge, black));
+}
+#sm-editor[data-more-left] { --left-edge: transparent; }
+#sm-editor[data-more-right] { --right-edge: transparent; }
 #sm-preview {
   border-bottom-right-radius: 9px;
   padding: 20px 24px;
@@ -180,8 +196,11 @@
 #sm-new-file { width: min(420px, 100% - 32px); }
 .editor-dialog-head { margin-bottom: 12px; }
 .editor-dialog-head h2 { margin: 0; }
-.editor-dialog p { font-size: var(--text-sm); margin-bottom: 20px; }
-.editor-dialog fieldset { padding: 0; border: 0; margin: 20px 0; min-width: 0; }
+.editor-meta { margin-bottom: 20px; }
+.editor-meta p { display: flex; flex-wrap: wrap; gap: 0 16px; margin: 0; font-size: var(--text-sm); }
+.editor-dialog .checks { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 16px; }
+.editor-dialog .checks label { min-width: 0; overflow-wrap: anywhere; }
+.editor-dialog fieldset { padding: 0; border: 0; margin: 16px 0; min-width: 0; }
 .editor-dialog legend { padding: 0; margin-bottom: 8px; font-size: var(--text-sm); font-weight: 600; }
 .editor-dialog form > .btn { margin-top: 16px; }
 .revision-history { margin-top: 24px; }
@@ -189,7 +208,7 @@
 .revision-history td:last-child:not([colspan]) { text-align: right; }
 @media (max-width: 900px) {
   .split-editor {
-    --panel-height: clamp(240px, calc(50svh - 148px), 480px);
+    --available-height: clamp(240px, 50svh - 148px, 480px);
     grid-template-columns: minmax(0, 1fr);
   }
   .editor-render { border-left: 0; border-top: 1px solid var(--border); }
@@ -202,14 +221,32 @@
   .artifact-head { position: relative; gap: 8px; }
   .artifact-title { display: block; }
   .artifact-title h1 { font-size: 1.375rem; }
-  .artifact-state summary { min-height: 32px; }
+  .artifact-state summary { min-height: 36px; }
   .artifact-actions { gap: 4px; }
-  .artifact-actions .btn-ghost { padding-inline: 8px; }
-  .artifact-actions .btn-ghost span { display: none; }
+  .artifact-actions .btn-ghost { padding-inline: 8px; gap: 6px; }
+  .artifact-actions .btn-ghost span:first-of-type { display: none; }
+  .editor-short-label { display: inline; }
+  .split-editor:has(#sm-editor-tabs:not([hidden])) {
+    --available-height: clamp(240px, 100svh - 292px, 800px);
+  }
+  #sm-editor-tabs { display: grid; grid-template-columns: 1fr 1fr; border-bottom: 1px solid var(--border); }
+  #sm-editor-tabs button {
+    min-height: 44px; color: var(--muted); font-size: var(--text-sm); font-weight: 600;
+  }
+  #sm-editor-tabs button[aria-selected=true] {
+    color: var(--accent); box-shadow: inset 0 -2px var(--accent);
+  }
+  #sm-editor-tabs button:focus-visible { outline-offset: -3px; }
+  .split-editor > [role=tabpanel] { grid-area: 2 / 1; border: none; }
+  .split-editor > [inert] { visibility: hidden; }
+  .code-frame { border-radius: 0 0 9px 9px; }
   .editor-dialog { --dialog-inset: 16px; padding: 16px; }
-  .editor-dialog .dialog-actions .btn { padding-inline: 8px; }
+  .editor-dialog-head { margin-bottom: 8px; }
+  .editor-meta { margin-bottom: 16px; }
+  .editor-meta p { column-gap: 12px; }
+  .editor-dialog .dialog-actions .btn { padding-inline: 16px; }
   .editor-dialog .field-grid { gap: 12px; }
-  .editor-dialog .checks { gap: 6px 16px; }
+  .editor-dialog .checks { grid-template-columns: repeat(2, minmax(0,1fr)); gap: 2px 12px; }
   .editor-dialog .checks label { min-height: 36px; }
   .find-bar:has(#sm-find-status:not(:empty)) { flex-wrap: wrap; height: auto; }
   #sm-find-status:not(:empty) { order: 3; width: 100%; padding: 0 4px 4px; }
@@ -228,9 +265,17 @@
   .revision-history tbody td { min-width: 0; padding: 0; border: none; grid-column: 1; }
   .revision-history td:last-child:not([colspan]) { grid-column: 2; grid-row: 1 / 4; align-self: center; }
 }
+@media (max-width: 359px) {
+  .artifact-head { display: grid; grid-template-columns: 1fr auto; }
+  .artifact-title { display: contents; }
+  .artifact-title h1 { grid-column: 1 / -1; }
+  .editor-dialog .checks label { font-size: var(--text-sm); gap: 6px; }
+  .preview-bar { gap: 4px; }
+  #sm-btn-preview { padding-inline: 6px; }
+}
 @media (min-width: 370px) and (max-width: 499px) {
   .editor-dialog .field-grid { grid-template-columns: repeat(2, minmax(0,1fr)); }
-  .editor-dialog select { font-size: var(--text-sm); padding-inline: 8px; }
+  .editor-dialog select { font-size: var(--text-sm); padding-inline: 8px 26px; background-position: right 6px center; }
 }
 @media (min-width: 641px) {
   .revision-history .mobile-sort { display: none; }

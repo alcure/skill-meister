@@ -105,7 +105,7 @@ fn suggestions(i: &I18n, recs: &[SkillRecommendation]) -> String {
                 "delivery",
                 "delivery",
                 "on_demand",
-                tr(lang, "On demand", "Sob demanda"),
+                tr(lang, "Use on demand", "Usar sob demanda"),
             ),
             RecommendationAction::Disable => {
                 catalog::artifact_action(&path, "toggle", "enabled", "false", &i.t("btn-disable"))
@@ -116,7 +116,7 @@ fn suggestions(i: &I18n, recs: &[SkillRecommendation]) -> String {
             ),
         };
         let detail = if r.reclaimable_tokens == 0 {
-            esc(&tr_reason(lang, r))
+            esc(tr_reason(lang, r).trim_end_matches('.'))
         } else {
             format!(
                 "{} · {} tokens",
@@ -186,10 +186,20 @@ fn most_used(i: &I18n, top: &[SkillUsageSummary]) -> String {
             tr(l, "Browse catalog", "Ver catálogo")
         );
     }
+    let expand = if top.len() > 5 {
+        format!(
+            r#"<button type="button" class="expand-usage" aria-expanded="false" aria-controls="top-skills"><span>{}</span><span>{}</span>{}</button>"#,
+            tr(l, "Show more", "Mostrar mais"),
+            tr(l, "Show less", "Mostrar menos"),
+            icon("chevron-down")
+        )
+    } else {
+        String::new()
+    };
     format!(
         r#"<section class="most-used"><h2>{}</h2><div class="table-wrap">
-  <table><thead><tr><th>Skill</th><th class="numeric">{}</th><th class="numeric">{}</th></tr></thead>
-  <tbody>{rows}</tbody></table></div></section>"#,
+  <table id="top-skills"><thead><tr><th>Skill</th><th class="numeric">{}</th><th class="numeric">{}</th></tr></thead>
+  <tbody>{rows}</tbody></table></div>{expand}</section>"#,
         i.t("section-top-skills"),
         i.t("label-uses"),
         i.t("label-last-use")

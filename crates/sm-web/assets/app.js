@@ -93,6 +93,35 @@
     }
   });
 
+  document.addEventListener("click", event => {
+    const toggle = event.target.closest(".filter-switch, .expand-usage");
+    if (toggle) {
+      const open = toggle.getAttribute("aria-expanded") === "true";
+      toggle.setAttribute("aria-expanded", String(!open));
+    }
+    const clear = event.target.closest(".search-clear");
+    if (clear) {
+      const search = clear.form.elements.q;
+      search.value = "";
+      search.focus();
+      if (search.defaultValue) clear.form.requestSubmit();
+    }
+  });
+
+  // Desktop filters apply directly. On mobile, allow several changes in one disclosure.
+  document.addEventListener("change", event => {
+    const select = event.target.closest("#catalog-options select");
+    if (select && matchMedia("(min-width: 721px)").matches) select.form.requestSubmit();
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || !event.target.closest("#catalog-options")) return;
+    const toggle = document.querySelector(".filter-switch[aria-expanded=true]");
+    if (toggle) {
+      toggle.setAttribute("aria-expanded", "false");
+      toggle.focus();
+    }
+  });
+
   // Keep an action menu reachable on the last visible row of a long list.
   document.addEventListener("toggle", event => {
     const menu = event.target;
@@ -112,6 +141,7 @@
     all.indeterminate = count > 0 && count < rows.length;
     all.disabled = rows.length === 0;
     bulk.hidden = !count;
+    if (count) document.querySelector(".filter-switch")?.setAttribute("aria-expanded","false");
     bulk.querySelector("output").textContent = isPt
       ? count + (count === 1 ? " selecionado" : " selecionados")
       : count + " selected";
@@ -246,12 +276,18 @@
     const locale = isPt ? "pt-BR" : "en-US";
     const day = new Intl.DateTimeFormat(locale, isPt ? {dateStyle:"short"} : {dateStyle:"medium"});
     const hour = new Intl.DateTimeFormat(locale, {hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
+    const short = new Intl.DateTimeFormat(locale, {day:"2-digit", month:isPt ? "2-digit" : "short"});
+    const now = new Date();
     for (const time of document.querySelectorAll("time[data-local]")) {
       const instant = new Date(time.dateTime);
       if (Number.isNaN(instant.getTime())) continue;
       const clock = document.createElement("span");
       clock.textContent = hour.format(instant);
-      time.replaceChildren(day.format(instant) + " ", clock);
+      let date = day.format(instant);
+      if (time.closest(".most-used") && instant.getFullYear() === now.getFullYear()) {
+        date = instant.toDateString() === now.toDateString() ? (isPt ? "Hoje" : "Today") : short.format(instant);
+      }
+      time.replaceChildren(date + " ", clock);
     }
   }
 

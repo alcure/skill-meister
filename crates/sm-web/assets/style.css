@@ -39,9 +39,10 @@ body {
   background: var(--bg);
   color: var(--text);
   font: var(--text-body)/1.55 var(--sans);
-  font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
 }
+time, output, .numeric, .overview-meta, .result-count, .distribution-links strong,
+#sm-editor-stats, .line-gutter { font-variant-numeric: tabular-nums; }
 ::selection { background: color-mix(in srgb, var(--accent) 22%, transparent); }
 a { color: var(--accent); text-decoration: none; text-underline-offset: 3px; }
 a:hover, p a { text-decoration: underline; }
@@ -235,12 +236,42 @@ input:not([type=checkbox], [type=radio], [type=hidden]), select, textarea {
   transition: border-color 160ms var(--ease), box-shadow 160ms var(--ease);
 }
 input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
-select { cursor: pointer; }
+select {
+  cursor: pointer;
+  appearance: none;
+  height: 40px;
+  padding-right: 36px;
+  line-height: normal;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2370837d' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-size: 16px;
+  background-position: right 10px center;
+}
+input:not([type=checkbox], [type=radio], [type=hidden]) { height: 40px; }
+@media (forced-colors: active) {
+  select { appearance: auto; background-image: none; }
+}
 :where(input, select, textarea):focus-visible:not([type=checkbox],[type=radio]) {
   outline: 2px solid var(--accent); outline-offset: 1px;
 }
 input:is([type=checkbox],[type=radio]) {
   width: 16px; height: 16px; margin: 0; flex: none; cursor: pointer; accent-color: var(--accent);
+}
+@media (forced-colors: none) {
+  input[type=checkbox] {
+    appearance: none; border: 1.5px solid light-dark(#879691, #879993);
+    border-radius: 4px; display: inline-grid; place-content: center; background: var(--bg);
+    vertical-align: middle;
+  }
+  input[type=checkbox]:is(:checked,:indeterminate) { background: var(--accent); border-color: var(--accent); }
+  input[type=checkbox]:checked::after {
+    content: ""; width: 8px; height: 4px;
+    border: solid var(--accent-text); border-width: 0 0 2px 2px; transform: translateY(-1px) rotate(-45deg);
+  }
+  input[type=checkbox]:indeterminate::after {
+    content: ""; width: 9px; height: 2px; background: var(--accent-text); transform: none; border: 0;
+  }
+  input[type=checkbox]:disabled { opacity: .6; cursor: default; }
 }
 .checks { gap: 8px 20px; }
 .checks label, .check-inline { display: inline-flex; flex-wrap: nowrap; min-height: 32px; }
@@ -306,13 +337,13 @@ th .sort-label {
 .sort-label::after {
   content: ""; display: inline-block; width: 6px; height: 6px; flex: none;
   border-bottom: 1.5px solid currentColor; border-right: 1.5px solid currentColor;
-  transform: translateY(-1px) rotate(45deg); opacity: 0;
+  transform: translateY(-1px) rotate(45deg); opacity: .52;
 }
 th:not([aria-sort=none]) .sort-label::after, .sort-label:is(:focus-visible,:hover)::after { opacity: 1; }
 th[aria-sort=ascending] .sort-label::after { transform: translateY(2px) rotate(-135deg); }
 td:has(> .action-menu), th.actions { text-align: end; }
 .state-dot {
-  display: inline-flex; align-items: center; gap: 8px;
+  display: inline-flex; align-items: center; gap: 8px; vertical-align: middle;
   font-weight: 500; color: var(--muted); font-size: var(--text-sm);
 }
 .state-dot::before { content: ""; width: 7px; height: 7px; border-radius: 50%; flex: none; background: currentColor; }
@@ -347,9 +378,10 @@ td:has(> .action-menu), th.actions { text-align: end; }
   .responsive tbody tr:has(td > .action-menu) { position: relative; }
   .responsive tbody tr:has(td > .action-menu) td:first-child { padding-right: 48px; }
   .responsive tbody td:last-child:has(> .action-menu) { position: absolute; top: 5px; right: 0; }
-  .mobile-sort { display: flex; align-items: center; gap: 8px; font-size: var(--text-sm); color: var(--muted); }
-  .mobile-sort select { display: block; flex: 1; width: auto; background: transparent; max-width: 100%;
-    border: 0; padding-inline: 0; font-size: var(--text-sm); color: var(--text); font-weight: 550; }
+  .mobile-sort { display: flex; align-items: center; gap: 8px; width: fit-content; max-width: 100%; margin-left: auto; font-size: var(--text-sm); color: var(--muted); }
+  .mobile-sort select { display: block; flex: 1; width: auto; background-color: transparent; background-position: right center; max-width: 100%;
+    border: 0; padding-inline: 6px 20px; font-size: var(--text-sm); color: var(--text); font-weight: 550; }
+  input:not([type=checkbox],[type=radio],[type=hidden]), select { height: 44px; }
   dialog { --dialog-inset: 20px; padding: 20px; }
 }
 @media (prefers-reduced-motion: reduce) {

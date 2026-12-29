@@ -27,7 +27,7 @@ pub fn editor_page(
     let (state_class, state) = match (meta.enabled, meta.delivery) {
         (false, _) => ("state-disabled", tr(lang, "Disabled", "Desativada")),
         (true, SkillDelivery::OnDemand) => ("state-ondemand", tr(lang, "On demand", "Sob demanda")),
-        (true, SkillDelivery::Native) => ("state-active", tr(lang, "Active", "Ativa")),
+        (true, SkillDelivery::Native) => ("state-active", tr(lang, "Native", "Nativa")),
     };
     let toggle = i18n.t(if meta.enabled {
         "btn-disable"
@@ -40,6 +40,10 @@ pub fn editor_page(
         "Remover este item do cofre?",
     );
     let properties = tr(lang, "Properties", "Propriedades");
+    let settings = tr(lang, "Settings", "Ajustes");
+    let edit = tr(lang, "Edit", "Editar");
+    let preview = tr(lang, "Preview", "Prévia");
+    let view = tr(lang, "File view", "Visualização do arquivo");
     let add_file = tr(lang, "New file", "Novo arquivo");
     let find = tr(lang, "Find in file", "Buscar no arquivo");
     let refresh = tr(lang, "Refresh preview", "Atualizar prévia");
@@ -82,13 +86,17 @@ pub fn editor_page(
     </details>
   </div>
   <div class="artifact-actions">
-    <button class="btn btn-ghost" type="button" data-dialog="sm-properties" aria-haspopup="dialog" aria-label="{properties}" title="{properties}">{}<span>{properties}</span></button>
-    <button class="btn btn-primary" type="submit" form="sm-editor-form" aria-keyshortcuts="Control+S Meta+S">{}</button>
+    <button class="btn btn-ghost" type="button" data-dialog="sm-properties" aria-haspopup="dialog" title="{properties}">{}<span>{properties}</span><span class="editor-short-label">{settings}</span></button>
+    <button id="sm-save" class="btn" type="submit" form="sm-editor-form" aria-keyshortcuts="Control+S Meta+S">{}</button>
   </div>
 </header>
 {notice_html}
 <div class="split-editor">
-  <section class="editor-source" aria-label="{}">
+  <div id="sm-editor-tabs" role="tablist" aria-label="{view}" hidden>
+    <button id="sm-tab-edit" type="button" role="tab" aria-controls="sm-edit-panel" aria-selected="true">{edit}</button>
+    <button id="sm-tab-preview" type="button" role="tab" aria-controls="sm-preview-panel" aria-selected="false" tabindex="-1">{preview}</button>
+  </div>
+  <section id="sm-edit-panel" class="editor-source" aria-label="{}">
     <div class="file-bar">
       <details class="menu file-menu">
         <summary title="{file}">{}<span>{file}</span>{arrow}</summary>
@@ -115,10 +123,10 @@ pub fn editor_page(
       </div>
     </form>
   </section>
-  <section class="editor-render" aria-labelledby="sm-preview-status">
+  <section id="sm-preview-panel" class="editor-render" aria-label="{preview}">
     <div class="preview-bar">
-      <span id="sm-preview-status" role="status">{}</span>
-      <button id="sm-btn-preview" class="icon-btn" type="button" title="{refresh}" aria-label="{refresh}" aria-keyshortcuts="Control+P Meta+P">{}</button>
+      <span id="sm-preview-status" role="status">{preview}</span>
+      <button id="sm-btn-preview" class="btn btn-sm btn-ghost" type="button" title="{refresh}" aria-label="{refresh}" aria-keyshortcuts="Control+P Meta+P">{}{}</button>
     </div>
     <div id="sm-preview" class="preview-box" tabindex="0"></div>
   </section>
@@ -164,8 +172,8 @@ pub fn editor_page(
         icon("search"),
         tr(lang, "Next", "Próximo"),
         esc(content),
-        tr(lang, "Preview", "Prévia"),
         icon("refresh"),
+        tr(lang, "Refresh", "Atualizar"),
         tr(lang, "Shortcuts", "Atalhos"),
         esc(&i18n.t("btn-save")),
         tr(lang, "Undo", "Desfazer"),
@@ -229,7 +237,10 @@ fn properties_dialog(
     <h2 id="sm-properties-title">{title}</h2>
     <button class="icon-btn" type="button" data-close-dialog aria-label="{}">{}</button>
   </div>
-  <p class="muted">{} · {} {} · {} {} · ~{} {} · ~{} {}</p>
+  <div class="editor-meta muted">
+    <p><span>{}</span><span>{} {}</span><span>{} {}</span></p>
+    <p><span>~{} {}</span><span>~{} {}</span></p>
+  </div>
   <form method="post" action="{path}/meta">
     <div class="field-grid">
       <div>
@@ -295,9 +306,9 @@ fn properties_dialog(
         tr(lang, "Public", "Pública"),
         esc(&i18n.t("label-license")),
         esc(meta.license.as_deref().unwrap_or("")),
-        esc(&i18n.t("label-clients")),
+        tr(lang, "Tools", "Ferramentas"),
         tr(lang, "Cancel", "Cancelar"),
-        tr(lang, "Save properties", "Salvar propriedades"),
+        esc(&i18n.t("btn-save")),
     )
 }
 

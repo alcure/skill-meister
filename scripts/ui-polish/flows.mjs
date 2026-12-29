@@ -49,6 +49,11 @@ try {
     await page.keyboard.press('Escape');
     assert.equal(await system.evaluate(m => m.open), false);
     if (mobile) await page.keyboard.press('Escape');
+    if (mobile) {
+      assert.equal(await el('#top-skills tbody tr:visible').count(),5);
+      await click('.expand-usage');
+      assert.equal(await el('#top-skills tbody tr:visible').count(),8);
+    }
     await page.keyboard.press('/');
     assert.equal(await page.evaluate(() => document.activeElement.name), 'q');
     await page.keyboard.type('revisar-codigo');
@@ -58,7 +63,13 @@ try {
     assert.equal(await el('html').getAttribute('data-theme'), chosen);
     await click('.catalog-table .item a');
     await page.waitForURL('**/artifact/skill/revisar-codigo');
-    await el('#sm-preview h1').first().waitFor();
+    await el('#sm-preview h1').first().waitFor({state: 'attached'});
+    if (mobile) {
+      await click('#sm-tab-preview');
+      assert.ok(await el('#sm-preview h1').first().isVisible());
+      await el('#sm-tab-preview').press('ArrowLeft');
+      assert.ok(await el('#sm-editor').isVisible());
+    }
     await click('[data-dialog="sm-properties"]');
     assert.ok(await el('#sm-properties').isVisible());
     await checkWidth();
@@ -69,7 +80,7 @@ try {
     assert.ok(await el('.file-menu summary').evaluate(e => document.activeElement === e));
     const draft = '# Rascunho\n\n**Teste de edição**';
     await el('#sm-editor').fill(draft);
-    await el('#sm-preview strong').waitFor();
+    await el('#sm-preview strong').waitFor({state:'attached'});
     await el('#sm-editor').press('Control+f');
     await el('#sm-find-input').fill('edição');
     await page.keyboard.press('Enter');
@@ -85,7 +96,13 @@ try {
     await el('#sm-artifact-state[data-updated]').waitFor();
     assert.equal(await el('#sm-editor').inputValue(), draft);
     await el('#sm-editor').fill('# Segunda edição');
-    await el('#sm-preview h1').filter({hasText:'Segunda edição'}).waitFor();
+    await el('#sm-preview h1').filter({hasText:'Segunda edição'}).waitFor({state:'attached'});
+    if (mobile) {
+      await click('#sm-tab-preview');
+      assert.ok(await el('#sm-preview h1').isVisible());
+      await click('#sm-tab-edit');
+      assert.equal(await el('#sm-editor').inputValue(), '# Segunda edição');
+    }
 
     const exitWarning = page.waitForEvent('dialog');
     page.once('dialog', dialog => dialog.accept());
@@ -140,6 +157,14 @@ try {
     assert.equal(new URL(href, BASE).searchParams.get('q'), phrase);
     await click('.empty-results a');
     await page.waitForURL('**/catalog');
+    if (mobile) await click('.filter-switch');
+    await el('select[name=group]').selectOption('design');
+    if (mobile) await click('.apply-filters');
+    await page.waitForURL(/group=design/);
+    assert.equal(await el('.sm-row-check').count(),4);
+    await el('input[name=q]').fill('test');
+    await click('.search-clear');
+    assert.equal(await el('input[name=q]').inputValue(), '');
     await go('/import');
     await el('.source-switch label').last().click();
     assert.ok(await el('[action="/import/new"]').isVisible());

@@ -11,7 +11,62 @@
   const findButton = document.getElementById("sm-btn-find");
   const stats = document.getElementById("sm-editor-stats");
   const unsaved = document.getElementById("sm-unsaved");
+  const save = document.getElementById("sm-save");
+  const tabList = document.getElementById("sm-editor-tabs");
+  const editTab = document.getElementById("sm-tab-edit");
+  const previewTab = document.getElementById("sm-tab-preview");
+  const compact = window.matchMedia("(max-width: 640px)");
   let lineCount = 0;
+
+  // Keep both panels measurable so scroll mapping works even in the inactive tab.
+  function selectTab(selected) {
+    for (const tab of [editTab, previewTab]) {
+      const panel = document.getElementById(tab.getAttribute("aria-controls"));
+      const active = tab === selected;
+      tab.tabIndex = active ? 0 : -1;
+      tab.setAttribute("aria-selected", String(active));
+      panel.inert = compact.matches && !active;
+      if (compact.matches) {
+        panel.setAttribute("role", "tabpanel");
+        panel.setAttribute("aria-labelledby", tab.id);
+      } else {
+        panel.removeAttribute("role");
+        panel.removeAttribute("aria-labelledby");
+      }
+    }
+  }
+
+  function setLayout() {
+    const active = document.activeElement;
+    const previewFocused = active.closest("#sm-preview-panel") || active === previewTab;
+    if (!compact.matches && tabList.contains(active)) {
+      (previewFocused ? preview : editor).focus({preventScroll: true});
+    }
+    tabList.hidden = !compact.matches;
+    selectTab(previewFocused ? previewTab : editTab);
+  }
+
+  tabList.addEventListener("click", event => {
+    if (event.target.matches('[role="tab"]')) selectTab(event.target);
+  });
+  tabList.addEventListener("keydown", event => {
+    let next;
+    if (event.key === "Home") next = editTab;
+    else if (event.key === "End") next = previewTab;
+    else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      next = event.target === editTab ? previewTab : editTab;
+    } else return;
+    event.preventDefault();
+    selectTab(next);
+    next.focus();
+  });
+  compact.addEventListener("change", setLayout);
+  setLayout();
+
+  function markOverflow() {
+    editor.toggleAttribute("data-more-left", editor.scrollLeft > 1);
+    editor.toggleAttribute("data-more-right", editor.scrollWidth - editor.clientWidth - editor.scrollLeft > 1);
+  }
 
   function updateGutterAndStats() {
     const text = editor.value;
@@ -28,6 +83,8 @@
     stats.textContent = lines + " " + line + (lines === 1 ? "" : "s") + " · " +
       words + " " + word + (words === 1 ? "" : "s") + " · ~" + approx + (approx === 1 ? " token" : " tokens");
     unsaved.hidden = text === editor.defaultValue;
+    save.classList.toggle("btn-primary", !unsaved.hidden);
+    markOverflow();
     if (unsaved.hidden) window.removeEventListener("beforeunload", protectDraft);
     else window.addEventListener("beforeunload", protectDraft);
   }
@@ -38,6 +95,7 @@
   let timer, pending, queued, layoutFrame;
 
   function measureBlocks() {
+    markOverflow();
     const maxCode = editor.scrollHeight - editor.clientHeight;
     const maxView = preview.scrollHeight - preview.clientHeight;
     positions = [[0, 0]];
@@ -185,9 +243,16 @@
     } else if (mod && e.key.toLowerCase() === "p") {
       e.preventDefault();
       refreshPreview();
+      if (compact.matches) {
+        selectTab(previewTab);
+        preview.focus();
+      }
     } else if (e.key === "Escape") {
       if (!findBar.hidden) toggleFind(false);
-      else preview.focus();
+      else {
+        if (compact.matches) selectTab(previewTab);
+        preview.focus();
+      }
     } else if (e.key === "Tab" && !e.shiftKey && !mod && !e.altKey) {
       e.preventDefault();
       editor.setRangeText("  ", editor.selectionStart, editor.selectionEnd, "end");
@@ -208,6 +273,7 @@
   });
 
   editor.addEventListener("scroll", () => {
+    markOverflow();
     gutter.scrollTop = editor.scrollTop;
     syncScroll(editor);
   });
