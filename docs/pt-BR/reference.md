@@ -238,3 +238,18 @@ A cada ciclo de sincronização, o daemon detecta edições nos arquivos do Vaul
 Para acompanhar também um checkout Git do OMP-Skills, defina `omp_skills_dir` com o caminho absoluto em `[sync]` e reinicie o daemon. O monitor lê `catalogo.json`, as skills cadastradas e seus arquivos auxiliares. Alterações em arquivos rastreados dispensam commit. Para arquivos novos, use `git add` nos arquivos da skill. Enquanto houver arquivo não rastreado ou link simbólico na pasta, o monitor adia a importação dessa skill. A remoção da pasta não apaga a skill do Vault.
 
 Use `skill-meister sync --apply` para antecipar um ciclo e `skill-meister apply --dry-run` para conferir os links. Em conflito entre máquinas, consulte `skill-meister conflicts`. Se o checkout e o Vault mudaram separadamente, o daemon preserva os dois e registra a divergência no log. Concilie os arquivos das duas pastas para restabelecer uma base comum. A sincronização não escreve no checkout Git. Uma sessão já aberta pode exigir recarga para reler o catálogo.
+
+### Recuperação do token de administrador
+
+1. Enquanto ainda tiver o token de administrador, entre por HTTPS e abra **Máquinas → Recuperação de token**. Informe o token atual outra vez.
+2. Escaneie o QR no seu autenticador ou use a configuração manual. O servidor gera o QR localmente. Guarde a chave de recuperação de 64 caracteres em local seguro, separado do autenticador. A chave aparece uma vez.
+3. Cole a chave salva e confirme um código de seis dígitos em até dez minutos. O token atual continua válido.
+4. Se perder o token, escolha **Recuperar token de administrador** em **Entrar**. Informe a chave e um código novo. Salve o novo token e faça login novamente. Revise os tokens em **Máquinas**.
+
+A recuperação troca o token vinculado à chave e invalida imediatamente todas as sessões que o utilizam. Clientes que usam esse mesmo token precisam do novo valor. Recomenda-se um token de perfil `client` por máquina. Eles continuam válidos. Só administradores gerenciam tokens no painel.
+
+Cada código vale uma vez. Após cinco erros com a mesma chave, aguarde 15 minutos. O servidor mantém o hash da chave e a semente TOTP cifrada. A chave e o autenticador só são pedidos na recuperação. O login habitual continua por token.
+
+**Troca de aparelho ou perda da chave.** Se ainda tiver o token, execute `skill-meister token list` no servidor. Use o UUID exato em `skill-meister token reset-recovery <id>` e refaça o cadastro no painel. O comando desativa a recuperação anterior sem mudar o token.
+
+**Sem configuração prévia ou sem os dois fatores e sem o token.** No terminal privado do servidor, use `skill-meister token create novo-admin --role admin`. Guarde o resultado em um gerenciador de senhas. Confirme o acesso antes de revogar o antigo pelo UUID com `skill-meister token revoke <id>`. Na instalação Docker, prefixe os comandos com `docker exec skill-meister`. Não cole segredos em conversas ou logs.

@@ -238,3 +238,18 @@ On each sync cycle the daemon detects edits inside Vault bundles, including edit
 To watch an OMP-Skills Git checkout too, set the absolute `omp_skills_dir` path under `[sync]` and restart the daemon. The watcher reads `catalogo.json`, registered skills and their bundled files. Tracked edits need no commit. Stage new skill files with `git add`. Untracked files or symlinks in a skill directory defer its import. Removing a source directory never deletes a Vault skill.
 
 Run `skill-meister sync --apply` for an immediate cycle and `skill-meister apply --dry-run` to check links. Use `skill-meister conflicts` for concurrent edits across machines. If the checkout and Vault changed separately, the daemon keeps both and logs the divergence. Reconcile the two folders to establish a common base again. Sync never writes back to the checkout. Running sessions may need a reload to discover changes.
+
+### Admin token recovery
+
+1. While you still have your admin token, sign in over HTTPS and open **Machines → Token recovery**. Re-enter the current token.
+2. Scan the locally generated QR in your authenticator or use manual setup. Store the 64-character recovery key separately from the authenticator. The key is shown once.
+3. Paste the saved key and confirm a six-digit code within ten minutes. Your existing token stays valid.
+4. If you lose the token, choose **Recover admin token** on the login page. Enter the key and a fresh code. Save the new token, sign in again and review the tokens on **Machines**.
+
+Recovery replaces the token linked to the key and immediately invalidates every session using it. Update any clients sharing that token. Separate `client` tokens remain valid. Only admins can manage tokens in the dashboard.
+
+Each code works once. After five errors with the same key, wait 15 minutes. The server stores a hash of the recovery key and an encrypted TOTP seed. Normal login still uses a token.
+
+**Lost key or new phone.** If you still have the token, run `skill-meister token list` on the server. Use the exact UUID with `skill-meister token reset-recovery <id>` and enroll again in the dashboard. This disables the old recovery method and keeps the token valid.
+
+**No previous setup or missing both the token and a recovery factor.** In a private server terminal, run `skill-meister token create new-admin --role admin`. Store the result in a password manager. Verify access before revoking the old token by UUID with `skill-meister token revoke <id>`. For Docker, prefix these commands with `docker exec skill-meister`. Keep secrets out of chats and logs.

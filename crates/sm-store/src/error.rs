@@ -17,6 +17,9 @@ pub enum StoreError {
     #[error("vault error: {0}")]
     Vault(#[from] sm_vault::VaultError),
 
+    /// Failed to initialize or protect the authenticator.
+    #[error("authenticator unavailable")]
+    Authenticator,
     /// Random byte generation error while minting API tokens.
     #[error("random error: {0}")]
     Random(String),

@@ -493,6 +493,8 @@ enum TokenCmd {
     },
     /// List tokens (metadata only, never plaintext).
     List,
+    /// Remove the authenticator and recovery key by exact admin token ID on this server.
+    ResetRecovery { id: String },
     /// Revoke a token by ID or label.
     Revoke { id_or_label: String },
 }
@@ -1444,6 +1446,12 @@ async fn main() -> Result<()> {
                 }
                 TokenCmd::List => {
                     println!("{}", serde_json::to_string_pretty(&store.list_tokens()?)?);
+                }
+                TokenCmd::ResetRecovery { id } => {
+                    if !store.reset_recovery(&id)? {
+                        anyhow::bail!("no recovery setup for this token ID");
+                    }
+                    println!("Recovery removed. Sign in to enroll again.");
                 }
                 TokenCmd::Revoke { id_or_label } => {
                     let n = store.revoke_token(&id_or_label)?;

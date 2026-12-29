@@ -15,7 +15,7 @@ use sm_vault::GitRevision;
 
 const BRAND_ICON_IMG: &str = r#"<img src="/static/icon.png" alt="" width="24" height="24" style="border-radius:6px;display:block">"#;
 
-const fn tr<'a>(lang: Lang, en: &'a str, pt: &'a str) -> &'a str {
+pub(crate) const fn tr<'a>(lang: Lang, en: &'a str, pt: &'a str) -> &'a str {
     match lang {
         Lang::En => en,
         Lang::PtBr => pt,
@@ -197,6 +197,7 @@ pub fn login_page(i18n: &I18n, error: Option<&str>) -> String {
         <label class="check-inline mb-12"><input type="checkbox" name="remember" value="true" checked> {}</label>
         <div><button class="btn btn-primary" type="submit">{}</button></div>
       </form>
+      <p class="mt-16"><a href="/recover">{}</a></p>
     </div>
   </main>
   <script src="/static/editor.js"></script>
@@ -215,6 +216,11 @@ pub fn login_page(i18n: &I18n, error: Option<&str>) -> String {
             "Manter conectado neste dispositivo (1 ano)"
         ),
         esc(&i18n.t("label-sign-in")),
+        tr(
+            i18n.lang(),
+            "Recover admin token",
+            "Recuperar token de administrador"
+        ),
     )
 }
 
@@ -2032,6 +2038,7 @@ pub fn machines_page(
     <p>{}</p>
   </div>
 </div>
+<p class="mb-12"><a class="btn" href="/machines/recovery">{}</a></p>
 {minted_banner}
 <div class="table-wrap mb-16">
   <table>
@@ -2061,6 +2068,7 @@ pub fn machines_page(
             "Monitor synced machines and issue revocable per-device tokens.",
             "Monitore máquinas sincronizadas e emita tokens revogáveis por dispositivo."
         ),
+        tr(lang, "Token recovery", "Recuperação de token"),
         tr(lang, "Machine", "Máquina"),
         tr(lang, "OS", "SO"),
         tr(lang, "Revision", "Revisão"),

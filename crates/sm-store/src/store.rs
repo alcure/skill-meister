@@ -1,5 +1,8 @@
 //! Thread-safe SQLite store serving as the derived index and telemetry database.
 
+mod recovery;
+pub use recovery::Enrollment;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -392,6 +395,18 @@ impl Store {
                  created_at TEXT NOT NULL,
                  last_used_at TEXT,
                  revoked_at TEXT
+             );
+
+             CREATE TABLE IF NOT EXISTS token_recovery (
+                 token_id TEXT NOT NULL REFERENCES api_tokens(id) ON DELETE CASCADE,
+                 pending INTEGER NOT NULL,
+                 key_hash TEXT UNIQUE NOT NULL,
+                 sealed_seed BLOB NOT NULL,
+                 expires INTEGER NOT NULL,
+                 last_step INTEGER NOT NULL DEFAULT -1,
+                 failures INTEGER NOT NULL DEFAULT 0,
+                 locked_until INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY(token_id, pending)
              );
 
              CREATE TABLE IF NOT EXISTS cursors (
@@ -1394,9 +1409,7 @@ impl Store {
         label: &str,
         role: &str,
     ) -> Result<(ApiTokenInfo, String), StoreError> {
-        let mut raw = [0u8; 32];
-        getrandom::fill(&mut raw).map_err(|e| StoreError::Random(e.to_string()))?;
-        let token = format!("sm_{}", hex::encode(raw));
+        let token = mint_token()?;
         let token_hash = hash_token(&token);
         let info = ApiTokenInfo {
             id: Uuid::new_v4().to_string(),
@@ -2100,6 +2113,12 @@ fn push_prompt_term(terms: &mut Vec<String>, raw: &str, stopwords: &[&str]) {
     if !terms.iter().any(|t| t == raw) {
         terms.push(raw.to_owned());
     }
+}
+
+fn mint_token() -> Result<String, StoreError> {
+    let mut raw = [0u8; 32];
+    getrandom::fill(&mut raw).map_err(|e| StoreError::Random(e.to_string()))?;
+    Ok(format!("sm_{}", hex::encode(raw)))
 }
 
 fn hash_token(token: &str) -> String {

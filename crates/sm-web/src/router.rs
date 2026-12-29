@@ -1,5 +1,7 @@
 //! Axum router wiring REST APIs, sync endpoints, redesigned SSR Web UI, and opt-in `/mcp`.
 
+mod recovery;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -66,7 +68,28 @@ pub fn build_router(state: AppState) -> Router {
         .route("/static/style.css", get(serve_css))
         .route("/static/editor.js", get(serve_js))
         .route("/static/icon.png", get(serve_icon_png))
-        .route("/login", get(login_get).post(login_post))
+        .route(
+            "/login",
+            get(login_get)
+                .post(login_post)
+                .layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/recover",
+            get(recovery::form)
+                .post(recovery::reset)
+                .layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/machines/recovery",
+            get(recovery::settings)
+                .post(recovery::begin)
+                .layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/machines/recovery/confirm",
+            post(recovery::confirm).layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
         .route("/logout", post(logout_post))
         .route("/lang/{code}", get(set_lang))
         // Web UI routes
@@ -1659,7 +1682,7 @@ async fn conflicts_resolve(
 }
 
 async fn machines_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(r) = require_web_auth(&state, &headers) {
+    if let Err(r) = recovery::admin(&state, &headers) {
         return r;
     }
     let i18n = i18n_for(&state, &headers);
@@ -1679,7 +1702,7 @@ async fn machines_create_token(
     headers: HeaderMap,
     Form(form): Form<CreateTokenForm>,
 ) -> Response {
-    if let Err(r) = require_web_auth(&state, &headers) {
+    if let Err(r) = recovery::admin(&state, &headers) {
         return r;
     }
     if let Err(r) = require_same_origin(&headers) {
@@ -1706,7 +1729,7 @@ async fn machines_revoke_token(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(r) = require_web_auth(&state, &headers) {
+    if let Err(r) = recovery::admin(&state, &headers) {
         return r;
     }
     if let Err(r) = require_same_origin(&headers) {
@@ -2151,7 +2174,71 @@ mod tests {
             enable_mcp: true,
             default_lang: Lang::En,
         };
+        let (_, client) = state.store.create_token("machine", "client").unwrap();
         let app = build_router(state);
+
+        for (uri, method, body) in [
+            ("/machines", "GET", ""),
+            ("/machines/recovery", "GET", ""),
+            ("/machines/tokens", "POST", "role=admin&label=web"),
+            ("/machines/tokens/any/revoke", "POST", ""),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .method(method)
+                        .header(header::AUTHORIZATION, format!("Bearer {client}"))
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+        for uri in [
+            "/recover",
+            "/machines/recovery",
+            "/machines/recovery/confirm",
+        ] {
+            for (body, status) in [
+                (
+                    "token=x&key=x&code=000000".to_owned(),
+                    StatusCode::FORBIDDEN,
+                ),
+                ("x".repeat(2049), StatusCode::PAYLOAD_TOO_LARGE),
+            ] {
+                let resp = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(uri)
+                            .method("POST")
+                            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                            .header("sec-fetch-site", "cross-site")
+                            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), status);
+            }
+        }
+        let public = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/recover")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(public.status(), StatusCode::OK);
+        assert_eq!(public.headers()[header::CACHE_CONTROL], "private, no-store");
 
         for lang_hdr in ["pt-BR", "en-US"] {
             for uri in [
@@ -2163,6 +2250,7 @@ mod tests {
                 "/judge",
                 "/artifact/skill/skill-meister",
                 "/machines",
+                "/machines/recovery",
                 "/telemetry",
                 "/api/v1/projects",
                 "/api/v1/judge/config",
