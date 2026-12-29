@@ -137,7 +137,7 @@ pub fn groups_page(
             .collect::<String>();
         format!(
             r#"<div class="table-wrap">
-  <table class="responsive org-groups" aria-label="{}">
+  <table class="responsive org-groups" data-order="0:asc" aria-label="{}">
     <thead><tr><th>{}</th><th>{}</th><th>Skills</th><th class="actions" data-nosort>{}</th></tr></thead>
     <tbody>{rows}</tbody>
   </table>
@@ -207,6 +207,7 @@ fn group_row(i18n: &I18n, group: &SkillGroup) -> String {
         ),
     );
     let count = group.members.len();
+    let unit = if count == 1 { "skill" } else { "skills" };
     let members = if count == 0 {
         format!(
             r#"<span class="muted">{}</span>"#,
@@ -226,7 +227,7 @@ fn group_row(i18n: &I18n, group: &SkillGroup) -> String {
             }
         }).collect::<Vec<_>>().join(" ");
         format!(
-            r#"<div class="org-members"><strong>{count}</strong><span class="muted">{preview}</span></div>"#
+            r#"<div class="org-members"><strong>{count}<span class="compact-unit"> {unit}</span></strong><span class="muted">{preview}</span></div>"#
         )
     };
     format!(
@@ -270,7 +271,7 @@ pub fn projects_page(
         }
         format!(
             r#"<div class="table-wrap">
-  <table class="responsive org-projects" aria-label="{}">
+  <table class="responsive org-projects" data-order="0:asc" aria-label="{}">
     <thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th class="actions" data-nosort>{}</th></tr></thead>
     <tbody>{rows}</tbody>
   </table>
@@ -429,10 +430,15 @@ fn project_dialog(
         project.is_some_and(|p| p.sensitive),
         tr(
             lang,
-            "Sensitive project. Limit the judge to local search.",
-            "Projeto sensível. Limitar o juiz à busca local.",
+            "Sensitive project. Use local search only.",
+            "Projeto sensível. Usar só busca local.",
         ),
     );
+    let save = if project.is_some() {
+        tr(lang, "Save changes", "Salvar alterações")
+    } else {
+        tr(lang, "Create project", "Criar projeto")
+    };
     let profile_note = if project.is_none() {
         format!(
             r#"<small class="muted">{}</small>"#,
@@ -501,7 +507,7 @@ fn project_dialog(
             list(|p| &p.enable_skills),
             tr(lang, "Skills to exclude", "Skills para excluir"),
             list(|p| &p.disable_skills),
-            form_actions(lang, &i18n.t("btn-save-project"))
+            form_actions(lang, save)
         ),
     )
 }
@@ -708,7 +714,7 @@ fn plan_view(lang: Lang, plan: &JudgePlan, idx: usize, pending: bool) -> String 
     }
     if plan.status == "pending_review" {
         controls.push_str(&format!(
-            r#"<form method="post" action="{path}/dismiss"><button class="btn btn-ghost" type="submit">{}</button></form>"#,
+            r#"<form method="post" action="{path}/dismiss"><button class="btn" type="submit">{}</button></form>"#,
             tr(lang, "Dismiss plan", "Ignorar plano")
         ));
     }
@@ -766,7 +772,7 @@ fn plan_action(lang: Lang, action: &JudgePlanAction, pending: bool) -> String {
     format!(
         r#"<label class="org-change" title="{kind}">
   {control}<span>
-    <span class="org-change-text"><strong>{}</strong> <span>{}</span>{applied}</span>
+    <span class="org-change-text"><code>{}</code> <span>{}</span>{applied}</span>
     <span class="org-meta muted">{}</span>
   </span>
 </label>"#,
@@ -795,8 +801,8 @@ fn judge_settings(
     let model_note = if sources.is_empty() {
         tr(
             lang,
-            "Enter a model or close settings and choose “Refresh models” from the menu.",
-            "Digite um modelo ou feche a configuração e escolha “Atualizar modelos” no menu.",
+            "Enter the model name used by your provider.",
+            "Digite o nome do modelo usado pelo provedor.",
         )
         .to_owned()
     } else {
@@ -818,6 +824,7 @@ fn judge_settings(
             .collect::<Vec<_>>()
             .join("<br>")
     };
+    let args_example = tr(lang, "e.g. --mode=acp", "Ex. --mode=acp");
     let protected_groups = group_choices(
         lang,
         groups,
@@ -852,7 +859,7 @@ fn judge_settings(
   </label>
   <div class="field-grid org-acp">
     <label><span class="field-label">{}</span><input type="text" name="acp_harness" value="{}" placeholder="omp" spellcheck="false"></label>
-    <label><span class="field-label">{}</span><input type="text" name="acp_args" value="{}" placeholder="--mode=acp, --no-tools" spellcheck="false"></label>
+    <label><span class="field-label">{}</span><input type="text" name="acp_args" value="{}" placeholder="{args_example}" spellcheck="false"></label>
   </div>
   <label class="org-http"><span class="field-label">{}</span><input type="text" name="http_base_url" value="{}" spellcheck="false"></label>
   <div class="org-models">
@@ -1012,19 +1019,24 @@ pub fn telemetry_page(i18n: &I18n, summary: &OutcomeSummary) -> String {
         let reversed = decimal(lang, summary.taxa_revert * 100.0, 1);
         match lang {
             Lang::En => format!(
-                "<strong>{total} {count}</strong> in the last 90 days · {rework}% reworked · {reversed}% reverted"
+                "<strong>{total} {count}</strong> in the last 90 days · <strong>{rework}%</strong> reworked · <strong>{reversed}%</strong> reverted"
             ),
             Lang::PtBr => format!(
-                "<strong>{total} {count}</strong> nos últimos 90 dias · {rework}% de retrabalho · {reversed}% de reversão"
+                "<strong>{total} {count}</strong> nos últimos 90 dias · <strong>{rework}%</strong> de retrabalho · <strong>{reversed}%</strong> de reversão"
             ),
         }
     };
     let table = if summary.skills.is_empty() {
         String::new()
     } else {
-        let rows = summary
-            .skills
-            .iter()
+        let mut by_rate = summary.skills.iter().collect::<Vec<_>>();
+        by_rate.sort_by(|a, b| {
+            b.taxa_retrabalho
+                .total_cmp(&a.taxa_retrabalho)
+                .then(b.total.cmp(&a.total))
+        });
+        let rows = by_rate
+            .into_iter()
             .map(|s| {
                 let average = s.rodadas_media.map_or_else(
                     || tr(lang, "No data", "Sem dados").to_owned(),
@@ -1038,7 +1050,7 @@ pub fn telemetry_page(i18n: &I18n, summary: &OutcomeSummary) -> String {
   <td class="numeric">{}</td>
   <td class="numeric">{}</td>
   <td class="numeric">{}</td>
-  <td class="numeric" data-sort-value="{}">{rate}%</td>
+  <td class="numeric org-rate" data-sort-value="{}"><strong>{rate}%</strong></td>
   <td class="numeric" data-sort-value="{}">{average}</td>
 </tr>"#,
                     esc(&s.skill),
@@ -1053,7 +1065,7 @@ pub fn telemetry_page(i18n: &I18n, summary: &OutcomeSummary) -> String {
             .collect::<String>();
         format!(
             r#"<div class="table-wrap">
-  <table class="responsive org-results" aria-label="{}">
+  <table class="responsive org-results" data-order="5:desc" aria-label="{}">
     <thead><tr>
       <th>Skill</th><th class="numeric">Total</th><th class="numeric">{}</th>
       <th class="numeric">{}</th><th class="numeric">{}</th>
