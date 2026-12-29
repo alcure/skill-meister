@@ -193,9 +193,15 @@ pub fn catalog_page(
             .iter()
             .map(|row| catalog_row(i, row))
             .collect::<String>();
+        // The server groups by kind and then ID. A mixed list has no single active column.
+        let order = if rows.iter().all(|row| row.meta.kind == rows[0].meta.kind) {
+            r#" data-order="1:asc""#
+        } else {
+            ""
+        };
         format!(
             r#"<div class="table-wrap catalog-list">
-  <table class="catalog-table" data-mobile-sort>
+  <table class="catalog-table" data-mobile-sort{order}>
     <thead><tr><th class="row-check" data-nosort><label><input id="sm-select-all" type="checkbox" aria-label="{select_all}"><span>{select_all}</span></label></th>
       <th>{}</th><th>{}</th><th>{}</th><th class="numeric">{}</th><th class="numeric">{}</th>
       <th class="actions" data-nosort><span class="sr-only">{}</span></th></tr></thead>
@@ -259,7 +265,7 @@ pub fn catalog_page(
 </form>
 <div class="catalog-tabs"><nav aria-label="{}">{tabs}</nav>{clear}</div>
 <form id="sm-bulk-form" class="bulk-bar" method="post" action="/catalog/bulk" hidden>
-  <output aria-live="polite"></output>
+  <div class="selection-info"><output aria-live="polite"></output><span class="selection-scope"></span></div>
   <select name="action" aria-label="{}">
     <option value="on_demand">{}</option>
     <option value="native">{}</option>
@@ -353,7 +359,8 @@ pub fn advisor_page(
         );
         let tokens = r.reclaimable_tokens;
         let savings = if tokens > 0 {
-            format!("{tokens} tokens")
+            let verb = tr(l, "Save", "Economize");
+            format!(r#"<span class="compact-unit">{verb} </span>{tokens} tokens"#)
         } else {
             format!(
                 r#"<span class="muted">{}</span>"#,
@@ -414,9 +421,9 @@ pub fn advisor_page(
     let cost = stats.active_catalog_tokens;
     let subtitle = match l {
         Lang::PtBr => {
-            format!("Até {savings} dos {cost} tokens por prompt podem ser liberados.")
+            format!("O catálogo usa cerca de {cost} tokens por prompt.")
         }
-        Lang::En => format!("Save up to {savings} of the estimated {cost} tokens per prompt."),
+        Lang::En => format!("The catalog uses about {cost} tokens per prompt."),
     };
     let table = if recs.is_empty() {
         format!(
@@ -430,7 +437,7 @@ pub fn advisor_page(
     } else {
         format!(
             r#"<div class="table-wrap">
-<table class="responsive advisor-table">
+<table class="responsive advisor-table" data-order="3:desc">
 <thead><tr><th>Skill</th><th>{}</th><th class="numeric">{}</th><th class="numeric">{}</th><th class="actions" data-nosort>{}</th></tr></thead>
 <tbody>{rows}</tbody></table></div>"#,
             i.t("label-collection"),
@@ -439,8 +446,18 @@ pub fn advisor_page(
             tr(l, "Suggested action", "Ação sugerida")
         )
     };
+    let total = if savings > 0 {
+        let label = tr(
+            l,
+            "Estimated savings across all suggestions",
+            "Economia estimada com todas as sugestões",
+        );
+        format!(r#"<p class="advisor-total">{label} <strong>{savings} tokens</strong></p>"#)
+    } else {
+        String::new()
+    };
     let body = format!(
-        r#"<div class="page-head"><div><h1>{title}</h1><p>{subtitle}</p></div></div>{notice}{bulk}{table}"#
+        r#"<div class="page-head"><div><h1>{title}</h1><p>{subtitle}</p></div></div>{notice}{bulk}{table}{total}"#
     );
     layout(i, "advisor", &title, &body)
 }

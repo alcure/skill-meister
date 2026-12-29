@@ -29,13 +29,22 @@
 .catalog-tabs .clear-filter svg { width: 14px; }
 .bulk-bar {
   display: flex; padding: 8px 12px; gap: 12px; margin-block: 8px; align-items: center;
-  background: var(--accent-soft); border-radius: var(--radius);
+  background: var(--surface-subtle); border-radius: var(--radius);
   font-size: var(--text-sm); font-weight: 550;
   position: sticky; top: calc(var(--header) + 4px); z-index: 15;
 }
 .bulk-bar select { flex: none; width: auto; min-height: 34px; max-width: min(38%, 320px); font-size: var(--text-sm); height: 36px; padding: 6px 36px 6px 12px; }
 .bulk-bar select[name=group_id] { flex: 0 1 200px; }
 .bulk-bar .icon-btn { margin-left: auto; }
+.selection-info { min-width: 0; }
+.selection-info output, .selection-scope:not(:empty) { display: block; }
+.selection-scope { color: var(--muted); font-weight: 400; overflow-wrap: anywhere; }
+@media (min-width: 721px) {
+  .catalog-tabs, .bulk-bar { min-height: 56px; margin: 16px 0 12px; }
+  .container:has(.bulk-bar:not([hidden])) .catalog-tabs { display: none; }
+  .bulk-bar { padding-block: 6px; }
+  .bulk-bar .selection-info { flex: 0 1 200px; }
+}
 .catalog-table td { padding-block: 12px; }
 .catalog-table .row-check { width: 44px; padding: 0; }
 .row-check label { display: grid; place-items: center; width: 40px; height: 44px; }
@@ -69,7 +78,7 @@
   .catalog-head .btn-ghost span, .catalog-tabs nav { display: none; }
   .catalog-head .btn-ghost { width: 44px; padding-inline: 0; border-color: var(--border-strong); }
   .catalog-head .btn-primary { padding-inline: 12px; }
-  .catalog-head .row-actions { gap: 4px; }
+  .catalog-head .row-actions { gap: 8px; }
   .catalog-filters { grid-template-columns: minmax(0,1fr) auto; gap: 8px; }
   .filter-switch { display: inline-flex; padding-inline: 12px; }
   .filter-switch[aria-expanded=false] + #catalog-options { display: none; }
@@ -95,11 +104,11 @@
   .catalog-table .row-check label { width: 36px; justify-items: start; }
   .catalog-table th.row-check label { display: flex; align-items: center; width: auto; gap: 12px; }
   .catalog-table th.row-check label span { display: inline; }
-  .catalog-table tbody tr:has(.sm-row-check:checked) { box-shadow: -12px 0 var(--accent-soft), 12px 0 var(--accent-soft); }
+  .catalog-table tbody .row-check label { width: 40px; justify-items: center; }
   .catalog-table tbody { border-top: 1px solid var(--border); }
   .catalog-table tbody tr {
     position: relative; display: flex; flex-wrap: wrap; align-items: center;
-    gap: 6px 0; padding: 14px 4px 14px 32px;
+    gap: 6px 0; padding: 14px 4px 14px 42px;
   }
   .catalog-table tbody td { padding: 0; }
   .catalog-table td.row-check { position: absolute; top: 4px; left: 0; }
@@ -114,7 +123,7 @@
   .advisor-table tbody td, .advisor-table tbody td:nth-child(n+2):not(:last-child) { display: block; min-width: 0; color: var(--muted); padding: 0; }
   .advisor-table tbody td:first-child, .advisor-table tbody td:last-child { width: 100%; padding: 0; }
   .advisor-table tbody td:last-child { margin-top: 4px; }
-  .advisor-table tbody td:nth-child(4) { color: var(--text); }
+  .advisor-table tbody td:nth-child(3)[data-sort-value="0"] { display: none; }
   .advisor-table .row-actions { width: 100%; justify-content: space-between; }
 }
 @media (max-width: 360px) {
@@ -150,5 +159,15 @@
   .advisor-batch { display: grid; align-items: stretch; padding: 16px; margin-bottom: 8px; }
   .advisor-table tbody td:not(:first-child)[data-label]::before { content: none; }
   .advisor-table tbody td:is(:nth-child(3),:nth-child(4))[data-label]::before { content: "·"; }
+  .advisor-table tbody td:nth-child(4)[data-label] { color: var(--text); }
   .advisor-table tbody tr { border-top: 1px solid var(--border); border-bottom: none; }
+}
+.advisor-total { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px;
+  margin: 16px 0 0; max-width: none; color: var(--muted); font-size: var(--text-sm); }
+.advisor-total strong { color: var(--text); white-space: nowrap; }
+.advisor-table th.actions { padding-right: 48px; }
+@media (max-width: 720px) {
+  .advisor-total { margin-top: 0; padding-top: 16px; border-top: 1px solid var(--border); }
+  .catalog-table th.row-check label { padding-left: 11px; }
+  .catalog-table .state-dot { vertical-align: baseline; }
 }

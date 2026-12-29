@@ -97,7 +97,7 @@ fn suggestions(i: &I18n, recs: &[SkillRecommendation]) -> String {
         (Lang::PtBr, n) => format!(r#"<p class="muted">Economize até {n} tokens por prompt.</p>"#),
     };
     let mut list = String::new();
-    for r in recs.iter().take(5) {
+    for r in recs.iter().take(3) {
         let path = format!("/artifact/skill/{}", url_part(&r.skill_id));
         let action = match r.action {
             RecommendationAction::SwitchOnDemand => catalog::artifact_action(
@@ -119,7 +119,7 @@ fn suggestions(i: &I18n, recs: &[SkillRecommendation]) -> String {
             esc(tr_reason(lang, r).trim_end_matches('.'))
         } else {
             format!(
-                "{} · {} tokens",
+                "{} · {}&nbsp;tokens",
                 esc(tr_reason(lang, r).trim_end_matches('.')),
                 r.reclaimable_tokens
             )
@@ -163,14 +163,24 @@ fn most_used(i: &I18n, top: &[SkillUsageSummary]) -> String {
             .map(|s| harness_name(s))
             .collect::<Vec<_>>()
             .join(", ");
+        let client_display = match row.harnesses.as_slice() {
+            [first, rest @ ..] if !rest.is_empty() => {
+                let all = esc(&clients);
+                format!(
+                    r#"<small class="all-tools">{all}</small><small class="few-tools" title="{all}" aria-label="{all}">{} +{}</small>"#,
+                    esc(harness_name(first)),
+                    rest.len()
+                )
+            }
+            _ => format!("<small>{}</small>", esc(&clients)),
+        };
         let _ = write!(
             rows,
-            r#"<tr><td><a href="/artifact/skill/{}">{}</a><small>{}</small></td>
+            r#"<tr><td><a href="/artifact/skill/{}">{}</a>{client_display}</td>
 <td class="numeric" data-sort-value="{}"><div class="usage-meter">{}<strong>{}</strong></div></td>
 <td class="numeric muted" data-sort-value="{}">{}</td></tr>"#,
             url_part(&row.skill_id),
             esc(&row.skill_id),
-            esc(&clients),
             row.use_count,
             meter(row.use_count, max),
             row.use_count,
@@ -198,7 +208,7 @@ fn most_used(i: &I18n, top: &[SkillUsageSummary]) -> String {
     };
     format!(
         r#"<section class="most-used"><h2>{}</h2><div class="table-wrap">
-  <table id="top-skills"><thead><tr><th>Skill</th><th class="numeric">{}</th><th class="numeric">{}</th></tr></thead>
+  <table id="top-skills" data-order="1:desc"><thead><tr><th>Skill</th><th class="numeric">{}</th><th class="numeric">{}</th></tr></thead>
   <tbody>{rows}</tbody></table></div>{expand}</section>"#,
         i.t("section-top-skills"),
         i.t("label-uses"),
@@ -247,7 +257,7 @@ fn usage_by_harness(i: &I18n, budgets: &[HarnessBudgetRow], usage: &[UsageByHarn
     }
     format!(
         r#"<section class="harness-usage"><h2>{}</h2><div class="table-wrap">
-  <table><thead><tr><th>{}</th><th class="numeric">{}</th><th class="numeric">{}</th><th class="numeric">{}</th><th class="numeric">{}</th></tr></thead>
+  <table data-order="2:desc"><thead><tr><th>{}</th><th class="numeric">{}</th><th class="numeric">{}</th><th class="numeric">{}</th><th class="numeric">{}</th></tr></thead>
   <tbody>{rows}</tbody></table></div></section>"#,
         tr(lang, "Prompt cost and usage", "Custo e uso por ferramenta"),
         tr(lang, "Tool", "Ferramenta"),

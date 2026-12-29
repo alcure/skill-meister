@@ -40,7 +40,6 @@ pub fn editor_page(
         "Remover este item do cofre?",
     );
     let properties = tr(lang, "Properties", "Propriedades");
-    let settings = tr(lang, "Settings", "Ajustes");
     let edit = tr(lang, "Edit", "Editar");
     let preview = tr(lang, "Preview", "Prévia");
     let view = tr(lang, "File view", "Visualização do arquivo");
@@ -86,7 +85,7 @@ pub fn editor_page(
     </details>
   </div>
   <div class="artifact-actions">
-    <button class="btn btn-ghost" type="button" data-dialog="sm-properties" aria-haspopup="dialog" title="{properties}">{}<span>{properties}</span><span class="editor-short-label">{settings}</span></button>
+    <button class="btn btn-ghost" type="button" data-dialog="sm-properties" aria-haspopup="dialog" title="{properties}">{}<span>{properties}</span></button>
     <button id="sm-save" class="btn" type="submit" form="sm-editor-form" aria-keyshortcuts="Control+S Meta+S">{}</button>
   </div>
 </header>
@@ -226,6 +225,7 @@ fn properties_dialog(
             esc(&i18n.t("nav-groups"))
         )
     };
+    let artifact = esc(&meta.id);
     let last_use = row
         .last_use
         .as_deref()
@@ -234,7 +234,7 @@ fn properties_dialog(
     format!(
         r#"<dialog id="sm-properties" class="editor-dialog" aria-labelledby="sm-properties-title">
   <div class="editor-dialog-head">
-    <h2 id="sm-properties-title">{title}</h2>
+    <h2 id="sm-properties-title">{title} <span class="muted">· {artifact}</span></h2>
     <button class="icon-btn" type="button" data-close-dialog aria-label="{}">{}</button>
   </div>
   <div class="editor-meta muted">
@@ -264,7 +264,7 @@ fn properties_dialog(
       </div>
       <div>
         <label class="field-label" for="sm-license">{}</label>
-        <input type="text" id="sm-license" name="license" value="{}">
+        <input type="text" id="sm-license" placeholder="MIT" name="license" value="{}">
       </div>
     </div>
     <fieldset><legend>{}</legend><div class="checks">{clients}</div></fieldset>

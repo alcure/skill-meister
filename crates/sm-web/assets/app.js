@@ -143,8 +143,16 @@
     bulk.hidden = !count;
     if (count) document.querySelector(".filter-switch")?.setAttribute("aria-expanded","false");
     bulk.querySelector("output").textContent = isPt
-      ? count + (count === 1 ? " selecionado" : " selecionados")
-      : count + " selected";
+      ? count + " de " + rows.length + (count === 1 ? " selecionado" : " selecionados")
+      : count + " of " + rows.length + " selected";
+    const context = bulk.querySelector(".selection-scope");
+    const filters = document.querySelector(".catalog-filters");
+    const terms = [filters.elements.q.defaultValue];
+    for (const select of filters.querySelectorAll("select")) {
+      const current = Array.from(select.options).find(option => option.defaultSelected && option.value);
+      if (current) terms.push(current.textContent);
+    }
+    context.textContent = terms.filter(Boolean).join(" · ");
     const group = bulk.elements.group_id;
     const assigning = bulk.elements.action.value === "add_group";
     group.hidden = group.disabled = !assigning;
@@ -345,6 +353,12 @@
           const [column, dir] = mobile.value.split(":");
           sort(Number(column), dir, true);
         });
+      }
+      // Reflect the ordering already applied by the server, without re-sorting its results.
+      if (table.dataset.order && rows.length > 1) {
+        const [column, dir] = table.dataset.order.split(":");
+        columns[column].setAttribute("aria-sort", dir === "asc" ? "ascending" : "descending");
+        mobile.value = table.dataset.order;
       }
       try {
         const saved = JSON.parse(sessionStorage.getItem(sortKeyForTable(tableIdx)));
