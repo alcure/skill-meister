@@ -21,3 +21,5 @@ Acima ficam as capturas em 1440 × 900 nos temas claro e escuro. Abaixo, tablet 
 - Preservar o modo claro e o escuro e a alternância de idioma. Usar maiúsculas de frase, textos de pelo menos 13 px e números alinhados. Reservar monoespaçada para código, caminhos e edição.
 - A página se adapta à largura. O texto fonte do editor mantém as linhas do arquivo e admite rolagem interna. A prévia tem rolagem sincronizada própria.
 - O conteúdo das páginas pode mudar sem recarregar a navegação. O foco, o rascunho e o contexto de seleção precisam sobreviver às ações pertinentes.
+- Indicar a ordem da lista e preservar o critério escolhido na sessão. No celular, manter o controle acessível sem depender dos cabeçalhos de tabela.
+- Mostrar o alvo, o alcance e a consequência da ação no ponto de decisão. Apresentar escolhas secundárias sob demanda e preservar os dados dos campos que saem de vista.

@@ -201,14 +201,43 @@ try {
     await checkWidth();
     await page.keyboard.press('Escape');
     await go('/machines');
+    await click('a[href="#tokens-title"]');
+    assert.ok(await el('#tokens-title').evaluate(h => {
+      const rect = h.getBoundingClientRect();
+      return rect.top >= document.querySelector('.topbar').getBoundingClientRect().bottom && rect.bottom <= innerHeight;
+    }));
     await click('[data-dialog="create-token"]');
+    assert.ok(await el('#role-hint').isVisible());
+    assert.equal(await el('#token-role').inputValue(), 'client');
     await checkWidth();
     await page.keyboard.press('Escape');
+    await go('/conflicts');
+    await el('.original-diff summary').first().click();
+    assert.ok(await el('.original-diff pre').first().isVisible());
+    assert.equal(await el('.access-conflict').first().locator('form[action$="/resolve"]').count(), 3);
+    await checkWidth();
+    await go('/sync-log');
+    const details = el('.receipt-details').first();
+    const summary = details.locator('summary');
+    assert.ok(await el('.access-receipts .state-warn').first().isVisible());
+    assert.ok(await details.locator('time').first().isHidden());
+    await summary.press('Enter');
+    const receipt = details.locator('.access-receipts > div').first();
+    assert.ok(await receipt.locator('time').isVisible());
+    const target = await summary.boundingBox();
+    assert.ok(target.height >= 44 && target.y + target.height <= (await receipt.boundingBox()).y);
+    await checkWidth();
     await go('/sync-log?skill=nao-encontrada');
     assert.ok(await el('.access-empty').isVisible());
+    for (const [path, field] of [['/login', '#token'], ['/recover', '#key'], ['/machines/recovery', '#token']]) {
+      await go(path);
+      assert.ok(await el(field).evaluate(e => document.activeElement === e));
+      assert.ok(await el('#sm-theme-toggle').isVisible());
+      assert.ok(await el('a.language').isVisible());
+    }
     assert.deepEqual(errors, []);
     await context.close();
-    console.log('ok', lang, width, 'navigation, search, sorting, selection, actions, editing and dialogs');
+    console.log('ok', lang, width, 'navigation, search, sorting, selection, editing, dialogs, sync and access');
   }
 } finally {
   await browser.close();
