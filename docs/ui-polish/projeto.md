@@ -17,7 +17,7 @@ O preparo cria um ambiente privado em `.ui-polish/harness`. A trava confere os c
 
 O relatório, as imagens e o ambiente de teste ficam fora do Git. Use as dezenas 10 para o uso diário, 20 para organização e 30 para acesso e sincronização. O teste de aceitação inclui busca, seleção, ordenação, teclado, prévia, dois idiomas, estado vazio, confirmações de entrega, formulários de acesso e ausência de rolagem horizontal da página.
 
-Os testes de gravação e recuperação abrem instâncias temporárias próprias com a conta `harness`. Exigem Chromium, chromedriver e uv. Evite definir caminhos de configuração e dados de outra instância.
+Os testes de gravação e recuperação abrem instâncias temporárias próprias com a conta `harness`. Exigem Chromium, chromedriver e uv. O teste do editor verifica a rolagem nos dois sentidos, a atualização das propriedades e do histórico, a expiração da sessão em outra aba e a retomada do rascunho. Evite definir caminhos de configuração e dados de outra instância.
 
 ```sh
 cargo build --locked -p skill-meister

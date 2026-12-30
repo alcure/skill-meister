@@ -290,13 +290,20 @@
       if (!response.ok || url.searchParams.get("saved") !== "1") throw new Error();
       const page = new DOMParser().parseFromString(await response.text(), "text/html");
       const revisions = page.querySelector(".revision-history");
+      const metadata = page.querySelector("#sm-properties .editor-meta");
+      const license = page.getElementById("sm-license");
       const file = page.querySelector('#sm-editor-form input[name="file"]');
-      if (!revisions || file?.value !== editor.form.elements.file.value ||
+      if (!revisions || !metadata || !license || file?.value !== editor.form.elements.file.value ||
           page.querySelector("#sm-editor")?.value !== submitted) throw new Error();
 
       // Edits made during the request remain dirty and keep their navigation guard.
       editor.defaultValue = submitted;
       updateGutterAndStats();
+      // SKILL.md can update the license. Preserve independent edits in Properties.
+      const currentLicense = document.getElementById("sm-license");
+      if (currentLicense.value === currentLicense.defaultValue) currentLicense.value = license.value;
+      currentLicense.defaultValue = license.value;
+      document.querySelector("#sm-properties .editor-meta").replaceWith(metadata);
       document.querySelector(".revision-history").replaceWith(revisions);
       document.dispatchEvent(new Event("sm:history-updated"));
       saveStatus.classList.remove("notice-warn");

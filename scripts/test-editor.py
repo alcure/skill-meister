@@ -102,15 +102,18 @@ def run(home):
             driver.refresh()
             editor = select("#sm-editor")
             assert editor.get_property("value") == original
-            editor.send_keys(Keys.CONTROL, Keys.END)
-            editor.send_keys(Keys.ENTER, "Teste de gravação")
-            updated = editor.get_property("value")
+            updated = "---\nname: demo\nlicense: Apache-2.0\n---\n\n# Teste de gravação\n"
+            js("arguments[0].value=arguments[1];arguments[0].dispatchEvent(new Event('input'))",
+               editor, updated)
             count = len(driver.find_elements("css selector", ".revision-history tbody tr"))
+            metadata = select(".editor-meta").get_property("textContent")
             editor.send_keys(Keys.CONTROL, "s")
             wait.until(lambda d: select("#sm-save-status").is_displayed())
             assert not select("#sm-unsaved").is_displayed()
             assert len(driver.find_elements("css selector", ".revision-history tbody tr")) == count + 1
             assert len(driver.find_elements("css selector", ".revision-history .mobile-sort")) == 1
+            assert select("#sm-license").get_property("value") == "Apache-2.0"
+            assert select(".editor-meta").get_property("textContent") != metadata
             driver.refresh()
             assert select("#sm-editor").get_property("value") == updated
             # Expiry must keep the current document open, including the unsaved text.
@@ -124,6 +127,12 @@ def run(home):
             driver.close()
             driver.switch_to.window(main_tab)
             editor = select("#sm-editor")
+            # Saving the file should not overwrite a property being edited separately.
+            select('[data-dialog="sm-properties"]').click()
+            license_field = select("#sm-license")
+            license_field.clear()
+            license_field.send_keys("MIT")
+            license_field.send_keys(Keys.ESCAPE)
             editor.send_keys(Keys.CONTROL, Keys.END)
             editor.send_keys("!")
             draft = editor.get_property("value")
@@ -139,9 +148,11 @@ def run(home):
             driver.switch_to.window(main_tab)
             select("#sm-save").click()
             wait.until(conditions.invisibility_of_element_located(("css selector", "#sm-unsaved")))
+            assert select("#sm-license").get_property("value") == "MIT"
             driver.refresh()
             assert select("#sm-editor").get_property("value") == draft
-            print("PASS: scroll sync, live Markdown, save, revision history and retry after sign-in")
+            assert select("#sm-license").get_property("value") == "Apache-2.0"
+            print("PASS: scroll sync, live Markdown, save, properties, history and retry after sign-in")
     finally:
         server.terminate()
         server.wait(timeout=10)
