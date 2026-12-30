@@ -350,8 +350,8 @@ pub(crate) fn delivery_page(
             r#"<div class="table-wrap"><table class="responsive access-log" data-order="1:desc" aria-label="{title}">
   <thead><tr><th>Skill</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead>
   <tbody>"#,
-            tr(lang, "Server", "Servidor"),
-            tr(lang, "Source edit", "Edição na origem"),
+            tr(lang, "Server date", "Data no servidor"),
+            tr(lang, "Source", "Origem"),
             tr(lang, "Delivery", "Entrega"),
             tr(lang, "Machines", "Máquinas"),
         );
@@ -392,13 +392,14 @@ pub(crate) fn delivery_page(
                 !row.machines.is_empty() && row.machines.iter().all(|(_, stamp)| stamp.is_some());
             if all_received {
                 let count = row.machines.len();
-                let summary = match lang {
-                    Lang::PtBr => format!("{count} de {count} com confirmação"),
-                    Lang::En => format!("{count} of {count} confirmed"),
+                let summary = match (lang, count) {
+                    (Lang::PtBr, 1) => "1 de 1 recebeu".to_owned(),
+                    (Lang::PtBr, _) => format!("{count} de {count} receberam"),
+                    (Lang::En, _) => format!("{count} of {count} confirmed"),
                 };
                 let _ = write!(
                     body,
-                    r#"<details class="receipt-details"><summary>{summary}</summary>"#
+                    r#"<details class="receipt-details"><summary><span class="state-dot state-active">{summary}</span></summary>"#
                 );
             }
             body.push_str(r#"<div class="access-receipts">"#);

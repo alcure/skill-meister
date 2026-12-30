@@ -116,18 +116,18 @@
   align-items: baseline;
   gap: 8px;
 }
-.access-receipts .state-dot { color: var(--text); text-align: start; }
-.access-receipts .state-active::before { background: var(--accent); }
+.access-log .state-dot { color: var(--text); text-align: start; }
+.access-log .state-active::before { background: var(--accent); }
 .access-receipts .state-warn::before { background: var(--warn); }
 .access-receipts .state-warn + small { color: var(--warn); font-weight: 600; }
 .access-receipts .state-dot::before { box-sizing: border-box; }
-.receipt-details summary { font-size: var(--text-sm); cursor: pointer; color: var(--accent); font-weight: 550; padding-block: 6px; }
-.receipt-details[open] summary { margin-bottom: 6px; }
+.receipt-details summary { color: var(--muted); }
+.receipt-details summary:hover .state-dot { color: var(--accent); }
+.receipt-details[open] .access-receipts { margin-top: 4px; }
 .access-log :is(td,th) { vertical-align: top; font-size: var(--text-sm); }
 .access-log td { padding-block: 14px; }
 .access-log td:first-child strong { font-size: var(--text-body); }
 .access-log td > time { color: var(--muted); }
-.access-log td:last-child { padding-top: 12px; }
 .access-receipts small { text-align: end; }
 
 /* Diff markers remain visible independent of the theme and line colors. */
@@ -160,11 +160,11 @@
   list-style: none; font-size: var(--text-sm); font-weight: 550;
 }
 :is(.original-diff, .receipt-details) > summary::-webkit-details-marker { display: none; }
-:is(.original-diff, .receipt-details) > summary::before {
+.original-diff > summary::before, .receipt-details > summary::after {
   content: ""; width: 6px; height: 6px; margin-inline: 2px; flex: none;
   border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg);
 }
-:is(.original-diff, .receipt-details)[open] > summary::before { transform: rotate(45deg); }
+.original-diff[open] > summary::before, .receipt-details[open] > summary::after { transform: rotate(45deg); }
 .access-tokens [name=label]:focus-visible,
 .login-shell input:focus-visible { outline-offset: -1px; }
 @media (pointer: coarse) {
@@ -178,9 +178,12 @@
   .access-machines th:last-child { width: 11%; }
   .access-machines :is(th,td):last-child { text-align: right; }
   .access-token-list th:last-child { width: 84px; }
-  .access-log th:first-child { width: 20%; }
-  .access-log th:nth-child(4) { width: 14%; }
-  .access-log th:last-child { width: 31%; }
+  .access-log th:first-child { width: 22%; }
+  .access-log th:nth-child(4) { width: 16%; }
+  .access-log th:last-child { width: min(31%, 280px); }
+  .access-log td > time span { display: block; }
+  /* Align the first line while keeping the full touch target inside the cell. */
+  .access-log .receipt-details summary { min-height: 44px; margin-top: -12px; }
 }
 @media (min-width: 721px) and (max-width: 990px) {
   :is(.access-machines, .access-token-list, .access-log) :is(th, td) { padding-inline: 6px; font-size: var(--text-sm); }
@@ -188,9 +191,9 @@
   :is(.access-machines,.access-token-list,.access-log) :is(th,td):first-child { padding-left: 0; }
   :is(.access-machines,.access-token-list,.access-log) :is(th,td):last-child { padding-right: 0; }
   .access-log th:first-child { width: 20%; }
-  .access-log th:nth-child(2) { width: 17%; }
-  .access-log th:nth-child(3) { width: 18%; }
-  .access-log th:last-child { width: 31%; }
+  .access-log th:nth-child(2) { width: 19%; }
+  .access-log th:nth-child(3) { width: 15%; }
+  .access-log th:nth-child(4) { width: 15%; }
 }
 @media (max-width: 720px) {
   .login-shell { padding-block: 32px 64px; }
@@ -199,10 +202,14 @@
   .access-filter .search-box { flex: 1 1 140px; max-width: none; }
   .access-tokens { margin-top: 28px; }
   .access-token-list .access-actions:empty { display: none; }
+  .access-log tbody tr { padding-block: 12px; gap: 4px; }
   .access-log tbody td:first-child > div { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
   .access-log tbody td:first-child small { flex: none; max-width: 50%; text-align: end; }
+  .access-log tbody td:nth-child(3) > div { display: flex; flex-wrap: wrap; justify-content: end; gap: 0 8px; }
   .access-log tbody td:last-child { display: block; text-align: start; }
   .access-log tbody td:last-child::before { display: block; margin-bottom: 4px; }
+  .access-log tbody td:has(.receipt-details)::before { float: inline-start; line-height: 44px; margin: 0; }
+  .access-log .receipt-details summary { display: flex; width: fit-content; margin-inline-start: auto; min-height: 44px; }
   .access-conflict .diff-box > span { padding-inline: 12px; }
   .access-head { margin-bottom: 16px; }
   .access-head .row-actions { gap: 4px; }
@@ -210,8 +217,6 @@
   .access-machines tbody td:nth-child(2), .access-machines tbody td:nth-child(6) { display: none; }
   .access-machines tbody td:first-child small { font-weight: 400; }
   .access-machines tbody tr { padding-block: 12px; gap: 4px; }
-  .access-log .receipt-details summary { padding-block: 10px; }
-  .access-log td:last-child { padding-top: 0; }
   body:is([data-page=machines],[data-page=sync-log]) .mobile-sort select {
     border: 1px solid var(--border); field-sizing: content; padding-inline: 12px 32px;
     background-position: right 10px center;
