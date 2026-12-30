@@ -412,7 +412,14 @@ async fn logout_post() -> Response {
 
 async fn set_lang(Path(code): Path<String>, headers: HeaderMap) -> Response {
     let lang = Lang::from_tag(&code);
-    let mut resp = Redirect::to(&safe_relative_referer(&headers)).into_response();
+    let referer = safe_relative_referer(&headers);
+    // These actions render a result at a POST-only URL. Return to its GET page.
+    let destination = match referer.split('?').next() {
+        Some("/machines/tokens") => "/machines",
+        Some("/import/github" | "/import/new") => "/import",
+        _ => &referer,
+    };
+    let mut resp = Redirect::to(destination).into_response();
     let cookie = format!(
         "{LANG_COOKIE}={}; Path=/; Max-Age=31536000; SameSite=Lax",
         lang.code()
@@ -723,30 +730,34 @@ async fn groups_create(
         return r;
     }
     let id = slugify(&form.name);
-    if !id.is_empty() {
-        let members: Vec<String> = if form.from_collection.trim().is_empty() {
-            Vec::new()
-        } else {
-            state
-                .vault
-                .list_artifacts()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|m| m.kind == ArtifactKind::Skill && m.collection == form.from_collection)
-                .map(|m| m.id)
-                .collect()
-        };
-        let _ = state.vault.upsert_group(
-            SkillGroup {
-                id: id.clone(),
-                name: form.name.trim().to_owned(),
-                description: form.description.trim().to_owned(),
-                enabled: true,
-                members,
-                updated_at: now_rfc3339(),
-            },
-            &format!("create group {id}"),
-        );
+    if id.is_empty() {
+        return Redirect::to("/groups?notice=Invalid+group+name").into_response();
+    }
+    let members: Vec<String> = if form.from_collection.trim().is_empty() {
+        Vec::new()
+    } else {
+        state
+            .vault
+            .list_artifacts()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.kind == ArtifactKind::Skill && m.collection == form.from_collection)
+            .map(|m| m.id)
+            .collect()
+    };
+    let result = state.vault.upsert_group(
+        SkillGroup {
+            id: id.clone(),
+            name: form.name.trim().to_owned(),
+            description: form.description.trim().to_owned(),
+            enabled: true,
+            members,
+            updated_at: now_rfc3339(),
+        },
+        &format!("create group {id}"),
+    );
+    if result.is_err() {
+        return Redirect::to("/groups?notice=Group+save+failed").into_response();
     }
     Redirect::to("/groups?notice=Group+saved").into_response()
 }
@@ -882,28 +893,34 @@ async fn projects_save(
             _ => {}
         }
     }
-    let profiles = state.vault.list_projects().unwrap_or_default();
+    let Ok(profiles) = state.vault.list_projects() else {
+        return Redirect::to("/projects?notice=Project+save+failed").into_response();
+    };
     let id = profile_id(&id, &profiles);
-    if !id.is_empty() {
-        let existing = profiles.into_iter().find(|p| p.id == id);
-        let hashes = existing.map(|e| e.project_hashes).unwrap_or_default();
-        let _ = state.vault.upsert_project(
-            ProjectProfile {
-                id: id.clone(),
-                name: if name.is_empty() { id.clone() } else { name },
-                description,
-                path_patterns,
-                project_hashes: hashes,
-                groups,
-                enable_skills,
-                disable_skills,
-                sensitive,
-                enabled: true,
-                deleted: false,
-                updated_at: now_rfc3339(),
-            },
-            &format!("upsert project {id}"),
-        );
+    if id.is_empty() {
+        return Redirect::to("/projects?notice=Invalid+project+identifier").into_response();
+    }
+    let existing = profiles.into_iter().find(|p| p.id == id);
+    let hashes = existing.map(|e| e.project_hashes).unwrap_or_default();
+    let result = state.vault.upsert_project(
+        ProjectProfile {
+            id: id.clone(),
+            name: if name.is_empty() { id.clone() } else { name },
+            description,
+            path_patterns,
+            project_hashes: hashes,
+            groups,
+            enable_skills,
+            disable_skills,
+            sensitive,
+            enabled: true,
+            deleted: false,
+            updated_at: now_rfc3339(),
+        },
+        &format!("upsert project {id}"),
+    );
+    if result.is_err() {
+        return Redirect::to("/projects?notice=Project+save+failed").into_response();
     }
     Redirect::to("/projects?notice=Project+saved").into_response()
 }
@@ -1260,13 +1277,22 @@ async fn artifact_save(
     let Ok(kind) = kind_s.parse::<ArtifactKind>() else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if let Ok(meta) =
+    let Ok(meta) =
         state
             .vault
             .save_bundle_file(kind, &id, &form.file, &form.content, &state.machine_name)
-    {
-        let _ = state.store.upsert_artifact_from_vault(&state.vault, &meta);
-    }
+    else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            views::tr(
+                i18n_for(&state, &headers).lang(),
+                "Could not confirm the save. Go back to the editor and try again.",
+                "Não foi possível confirmar a gravação. Volte ao editor e tente novamente.",
+            ),
+        )
+            .into_response();
+    };
+    let _ = state.store.upsert_artifact_from_vault(&state.vault, &meta);
     Redirect::to(&format!(
         "/artifact/{kind_s}/{}?file={}&saved=1",
         views::url_part(&id),
@@ -1688,13 +1714,17 @@ async fn import_new_post(
         updated_by_machine: state.machine_name.clone(),
     };
     let files = BTreeMap::from([(filename.to_owned(), (body.into_bytes(), false))]);
-    if let Ok(saved) =
-        state
-            .vault
-            .write_artifact_files(meta, &files, &format!("create {kind}:{id}"))
-    {
-        let _ = state.store.upsert_artifact_from_vault(&state.vault, &saved);
-    }
+    let Ok(saved) = state
+        .vault
+        .write_artifact_files(meta, &files, &format!("create {kind}:{id}"))
+    else {
+        let i = i18n_for(&state, &headers);
+        return html_resp(views::import_page(
+            &i,
+            Some("Creation failed. Check the identifier and try again."),
+        ));
+    };
+    let _ = state.store.upsert_artifact_from_vault(&state.vault, &saved);
     Redirect::to(&format!(
         "/artifact/{}/{}",
         kind.as_str(),
@@ -2249,14 +2279,12 @@ mod tests {
         assert_eq!(profile_id("New App", &[]), "new-app");
     }
 
-    #[tokio::test]
-    async fn web_auth_gate_and_new_routes_render_both_locales() {
-        let dir = TempDir::new().unwrap();
+    fn web_fixture(dir: &TempDir) -> (AppState, String) {
         let vault = Vault::open_or_init(dir.path().join("vault")).unwrap();
         vault.ensure_builtin_skill().unwrap();
         let store = Store::open_in_memory().unwrap();
         store.rebuild_from_vault(&vault).unwrap();
-        let (_, token) = store.create_token("admin", "admin").unwrap();
+        let (_, token) = store.create_token("harness", "admin").unwrap();
 
         let state = AppState {
             mcp: Arc::new(McpServer::new(
@@ -2275,6 +2303,68 @@ mod tests {
             enable_mcp: true,
             default_lang: Lang::En,
         };
+        (state, token)
+    }
+
+    #[tokio::test]
+    async fn changing_language_returns_to_a_readable_page() {
+        for (from, expected) in [
+            ("/machines/tokens", "/machines"),
+            ("/import/github", "/import"),
+            ("/import/new", "/import"),
+            ("/catalog?group=design", "/catalog?group=design"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::REFERER,
+                format!("http://localhost{from}").parse().unwrap(),
+            );
+            let resp = set_lang(Path("en".to_owned()), headers).await;
+            assert_eq!(resp.headers()[header::LOCATION], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_writes_do_not_report_a_successful_save() {
+        let dir = TempDir::new().unwrap();
+        let (state, token) = web_fixture(&dir);
+        let app = build_router(state);
+        for (path, body, notice) in [
+            (
+                "/groups/create",
+                "name=---",
+                Some("/groups?notice=Invalid+group+name"),
+            ),
+            (
+                "/projects/save",
+                "id=---",
+                Some("/projects?notice=Invalid+project+identifier"),
+            ),
+            (
+                "/artifact/skill/absent/save",
+                "file=SKILL.md&content=sample",
+                None,
+            ),
+        ] {
+            let request = Request::post(path)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap();
+            let resp = app.clone().oneshot(request).await.unwrap();
+            if let Some(target) = notice {
+                assert_eq!(resp.headers()[header::LOCATION], target);
+            } else {
+                assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                assert!(!resp.headers().contains_key(header::LOCATION));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn web_auth_gate_and_new_routes_render_both_locales() {
+        let dir = TempDir::new().unwrap();
+        let (state, token) = web_fixture(&dir);
         let (_, client) = state.store.create_token("machine", "client").unwrap();
         let app = build_router(state);
 

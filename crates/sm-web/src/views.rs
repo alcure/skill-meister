@@ -83,10 +83,21 @@ fn notice(i: &I18n, message: Option<&str>) -> String {
     let label = if i.lang() == Lang::PtBr {
         match message {
             "Group saved" => "Grupo salvo.",
+            "Invalid group name" => {
+                "Use pelo menos uma letra de A a Z ou um número no nome do grupo."
+            }
+            "Group save failed" => "Não foi possível confirmar a gravação do grupo.",
             "Group updated" => "Grupo atualizado.",
             "Group delivery updated" => "Entrega do grupo atualizada.",
             "Group deleted" => "Grupo excluído.",
             "Project saved" => "Perfil salvo.",
+            "Invalid project identifier" => {
+                "Use pelo menos uma letra de A a Z ou um número no identificador do projeto."
+            }
+            "Project save failed" => "Não foi possível confirmar a gravação do projeto.",
+            "Creation failed. Check the identifier and try again." => {
+                "Falha ao criar o item. Confira o identificador e tente novamente."
+            }
             "Project deleted" => "Perfil excluído.",
             "Judge config saved" => "Configuração salva.",
             "API key saved (0600)" => "Chave de API salva.",

@@ -21,9 +21,8 @@ pub fn editor_page(
     let meta = &row.meta;
     let id = esc(&meta.id);
     let path = format!("/artifact/{}/{}", meta.kind.as_str(), url_part(&meta.id));
-    let notice_html = notice
-        .map(|n| format!(r#"<div class="notice" role="status">{}</div>"#, esc(n)))
-        .unwrap_or_default();
+    let notice_hidden = if notice.is_none() { " hidden" } else { "" };
+    let notice_text = esc(notice.unwrap_or_default());
     let (state_class, state) = match (meta.enabled, meta.delivery) {
         (false, _) => ("state-disabled", tr(lang, "Disabled", "Desativada")),
         (true, SkillDelivery::OnDemand) => ("state-ondemand", tr(lang, "On demand", "Sob demanda")),
@@ -89,7 +88,7 @@ pub fn editor_page(
     <button id="sm-save" class="btn" type="submit" form="sm-editor-form" aria-keyshortcuts="Control+S Meta+S">{}</button>
   </div>
 </header>
-{notice_html}
+<div id="sm-save-status" class="notice" role="status"{notice_hidden}>{notice_text}</div>
 <div class="split-editor">
   <div id="sm-editor-tabs" role="tablist" aria-label="{view}" hidden>
     <button id="sm-tab-edit" type="button" role="tab" aria-controls="sm-edit-panel" aria-selected="true">{edit}</button>

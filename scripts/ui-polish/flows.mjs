@@ -25,6 +25,13 @@ try {
     await SETUP(page);
     const el = selector => page.locator(selector);
     const click = selector => el(selector).click();
+    const cancelReplacement = async (submit, target) => {
+      const dialog = page.waitForEvent('dialog');
+      page.once('dialog', prompt => prompt.dismiss());
+      const [prompt] = await Promise.all([dialog, click(submit)]);
+      assert.equal(prompt.type(), 'confirm');
+      assert.ok(prompt.message().toLowerCase().includes(target));
+    };
     const checkWidth = async () =>
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), page.url());
     const go = async path => {
@@ -76,8 +83,12 @@ try {
     await page.keyboard.press('Escape');
     await click('.file-menu summary');
     await click('[data-dialog="sm-new-file"]');
+    await el('#sm-file-name').fill('SKILL.md');
+    await cancelReplacement('#sm-new-file [type=submit]', 'skill.md');
+    assert.ok(await el('#sm-new-file').isVisible());
     await click('#sm-new-file [data-close-dialog]');
     assert.ok(await el('.file-menu summary').evaluate(e => document.activeElement === e));
+    const original = await el('#sm-editor').inputValue();
     const draft = '# Rascunho\n\n**Teste de edição**';
     await el('#sm-editor').fill(draft);
     await el('#sm-preview strong').waitFor({state:'attached'});
@@ -97,11 +108,42 @@ try {
     assert.equal(await el('#sm-editor').inputValue(), draft);
     await el('#sm-editor').fill('# Segunda edição');
     await el('#sm-preview h1').filter({hasText:'Segunda edição'}).waitFor({state:'attached'});
+    const savePath = '**/artifact/skill/revisar-codigo/save';
+    await page.route(savePath, route => route.fulfill({status:503}), {times:1});
+    await el('#sm-editor').press('Control+s');
+    await el('#sm-save-status.notice-warn').waitFor();
+    assert.equal(await el('#sm-editor').inputValue(), '# Segunda edição');
+    assert.ok(await el('#sm-unsaved').isVisible());
+    await page.route(savePath, route => route.fulfill({status:303,headers:{location:'/login'}}), {times:1});
+    await click('#sm-save');
+    await el('#sm-save-status').filter({hasText:/sessão expirada|session expired/i}).waitFor();
+    assert.equal(await el('#sm-editor').inputValue(), '# Segunda edição');
+    await checkWidth();
+
+    // Return the read-only fixture after the next keystroke, without a real write.
+    await el('#sm-editor').fill(original);
+    let finishSave;
+    const pendingSave = new Promise(resolve => { finishSave = resolve; });
+    const savedPath = '/artifact/skill/revisar-codigo?file=SKILL.md&saved=1';
+    await page.route(savePath, async route => {
+      await pendingSave;
+      await route.fulfill({status:303,headers:{location:savedPath}});
+    }, {times:1});
+    await click('#sm-save');
+    await el('#sm-save:disabled').waitFor();
+    await el('#sm-editor').fill('# Terceira edição');
+    finishSave();
+    await el('#sm-save:enabled').waitFor();
+    assert.ok(await el('#sm-save-status:not(.notice-warn)').isVisible());
+    assert.ok(await el('#sm-editor').evaluate(e => e.defaultValue) === original);
+    assert.equal(await el('#sm-editor').inputValue(), '# Terceira edição');
+    assert.ok(await el('#sm-unsaved').isVisible());
+    await el('#sm-preview h1').filter({hasText:'Terceira edição'}).waitFor({state:'attached'});
     if (mobile) {
       await click('#sm-tab-preview');
       assert.ok(await el('#sm-preview h1').isVisible());
       await click('#sm-tab-edit');
-      assert.equal(await el('#sm-editor').inputValue(), '# Segunda edição');
+      assert.equal(await el('#sm-editor').inputValue(), '# Terceira edição');
     }
 
     const exitWarning = page.waitForEvent('dialog');
@@ -169,6 +211,12 @@ try {
     if (mobile) await click('.apply-filters');
     await page.waitForURL(/group=design/);
     assert.equal(await el('.sm-row-check').count(),4);
+    await page.goBack();
+    assert.equal(await el('select[name=group]').inputValue(), '');
+    assert.ok(await el('.sm-row-check').count() > 4);
+    await page.goForward();
+    assert.equal(await el('select[name=group]').inputValue(), 'design');
+    assert.equal(await el('.sm-row-check').count(), 4);
     await el('input[name=q]').fill('test');
     await click('.search-clear');
     assert.equal(await el('input[name=q]').inputValue(), '');
@@ -176,12 +224,22 @@ try {
     await el('.source-switch label').last().click();
     assert.ok(await el('[action="/import/new"]').isVisible());
     assert.ok(await el('[action="/import/github"]').isHidden());
+    await el('#artifact-id').fill('Revisar Codigo');
+    await el('#description').fill('Teste');
+    await cancelReplacement('[action="/import/new"] [type=submit]', 'revisar-codigo');
     await checkWidth();
     await go('/groups');
     await click('[data-dialog="org-new-group"]');
+    await el('#org-new-group [name=name]').fill('Design');
+    await cancelReplacement('#org-new-group [type=submit]', 'design');
     await checkWidth();
     await el('#org-new-group [data-close-dialog]').first().click();
     await go('/projects');
+    await click('[data-dialog="org-new-project"]');
+    await el('#org-new-project [name=name]').fill('Teste');
+    await el('#org-new-project [name=id]').fill('relatorios');
+    await cancelReplacement('#org-new-project [type=submit]', 'relatorios');
+    await page.keyboard.press('Escape');
     await el('.org-edit').last().click();
     assert.ok(await el('dialog[open] [name=id]').evaluate(input => input.readOnly && input.value.length > 0));
     await checkWidth();
@@ -231,7 +289,7 @@ try {
     assert.ok(await el('.access-empty').isVisible());
     for (const [path, field] of [['/login', '#token'], ['/recover', '#key'], ['/machines/recovery', '#token']]) {
       await go(path);
-      assert.ok(await el(field).evaluate(e => document.activeElement === e));
+      await el(field + ':focus').waitFor();
       assert.ok(await el('#sm-theme-toggle').isVisible());
       assert.ok(await el('a.language').isVisible());
     }

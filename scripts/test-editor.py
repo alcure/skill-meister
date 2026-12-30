@@ -18,7 +18,8 @@ from selenium.webdriver.support import expected_conditions as conditions
 
 
 def run(home):
-    env = dict(os.environ, HOME=str(home), SKILL_MEISTER_CONFIG=str(home / "config.toml"))
+    env = dict(os.environ, HOME=str(home), SKILL_MEISTER_CONFIG=str(home / "config.toml"),
+               SKILL_MEISTER_DATA_DIR=str(home / "data"))
     binary = Path("target/debug/skill-meister").resolve()
     old = subprocess.check_output(
         [binary, "token", "create", "harness", "--role", "admin"], env=env, text=True
@@ -99,8 +100,48 @@ def run(home):
             wait.until(lambda d: "Fim" in preview.text)
             assert js("return Array.from(arguments[0].querySelectorAll('[data-sm-line]'),m=>m.dataset.smLine)",preview) == ["3","5","8"]
             driver.refresh()
-            assert select("#sm-editor").get_property("value")==original
-            print("PASS: both directions, uneven blocks, live Markdown, manual save")
+            editor = select("#sm-editor")
+            assert editor.get_property("value") == original
+            editor.send_keys(Keys.CONTROL, Keys.END)
+            editor.send_keys(Keys.ENTER, "Teste de gravação")
+            updated = editor.get_property("value")
+            count = len(driver.find_elements("css selector", ".revision-history tbody tr"))
+            editor.send_keys(Keys.CONTROL, "s")
+            wait.until(lambda d: select("#sm-save-status").is_displayed())
+            assert not select("#sm-unsaved").is_displayed()
+            assert len(driver.find_elements("css selector", ".revision-history tbody tr")) == count + 1
+            assert len(driver.find_elements("css selector", ".revision-history .mobile-sort")) == 1
+            driver.refresh()
+            assert select("#sm-editor").get_property("value") == updated
+            # Expiry must keep the current document open, including the unsaved text.
+            main_tab = driver.current_window_handle
+            driver.switch_to.new_window("tab")
+            driver.get(base + "/")
+            if select(".nav-toggle").is_displayed():
+                select(".nav-toggle").click()
+            select('form[action="/logout"] button').click()
+            wait.until(conditions.url_to_be(base + "/login"))
+            driver.close()
+            driver.switch_to.window(main_tab)
+            editor = select("#sm-editor")
+            editor.send_keys(Keys.CONTROL, Keys.END)
+            editor.send_keys("!")
+            draft = editor.get_property("value")
+            select("#sm-save").click()
+            wait.until(conditions.visibility_of_element_located(("css selector", "#sm-save-status a")))
+            assert editor.get_property("value") == draft
+            assert select("#sm-unsaved").is_displayed()
+            select("#sm-save-status a").click()
+            wait.until(conditions.number_of_windows_to_be(2))
+            driver.switch_to.window(next(w for w in driver.window_handles if w != main_tab))
+            login(old)
+            driver.close()
+            driver.switch_to.window(main_tab)
+            select("#sm-save").click()
+            wait.until(conditions.invisibility_of_element_located(("css selector", "#sm-unsaved")))
+            driver.refresh()
+            assert select("#sm-editor").get_property("value") == draft
+            print("PASS: scroll sync, live Markdown, save, revision history and retry after sign-in")
     finally:
         server.terminate()
         server.wait(timeout=10)

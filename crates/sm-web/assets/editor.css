@@ -12,6 +12,8 @@
 .artifact-title h1 { overflow-wrap: anywhere; }
 .artifact-actions { flex: none; gap: 8px; }
 #sm-save:not(.btn-primary) { color: var(--accent); }
+#sm-save-status { flex-wrap: wrap; }
+#sm-save-status a { font-weight: 600; text-decoration: underline; }
 .artifact-state summary, .file-menu summary, .editor-keys summary {
   display: flex;
   align-items: center;

@@ -164,7 +164,58 @@
     }
     if (event.target.matches("#sm-select-all, .sm-row-check, #sm-bulk-form select")) syncSelection();
   });
-  window.addEventListener("pageshow", syncSelection);
+  window.addEventListener("pageshow", event => {
+    // A history traversal can restore draft form values over a different result set.
+    if (event.persisted || performance.getEntriesByType("navigation")[0]?.type === "back_forward") {
+      document.querySelector(".catalog-filters")?.reset();
+    }
+    syncSelection();
+  });
+
+  // Match the identifiers shown by the server, including punctuation and spaces.
+  function slug(value) {
+    return value.replace(/[^a-zA-Z0-9]+/g, "-").replace(/^-|-$/g, "").toLowerCase();
+  }
+
+  function replacementWarning(form) {
+    if (form.matches('#sm-new-file form')) {
+      const path = form.elements.file.value.trim().replaceAll("\\", "/").replace(/\/(?:\.\/|\/)*/g, "/");
+      const exists = Array.from(document.querySelectorAll(".file-nav a")).some(a => a.textContent === path);
+      if (exists) return isPt
+        ? 'O arquivo “' + path + '” já existe. Apagar o conteúdo e criar um arquivo vazio?'
+        : '“' + path + '” already exists. Clear its contents and start with an empty file?';
+    } else if (form.matches("#org-new-group form")) {
+      const id = slug(form.elements.name.value);
+      const link = document.querySelector('.org-groups a[href="/catalog?group=' + id + '"]');
+      if (link) return isPt
+        ? 'Substituir os membros e a descrição do grupo “' + link.textContent + '”?'
+        : 'Replace the members and description of the group “' + link.textContent + '”?';
+    } else if (form.matches("#org-new-project form")) {
+      const value = form.elements.id.value;
+      const ids = Array.from(document.querySelectorAll('input[name="id"][readonly]'), el => el.value);
+      const id = ids.includes(value) ? value : slug(value);
+      if (ids.includes(id)) return isPt
+        ? 'Substituir as configurações do projeto “' + id + '”?'
+        : 'Replace the settings for project “' + id + '”?';
+    } else if (form.matches('form[action="/import/new"]')) {
+      // This page does not load the catalog. Explain the existing replacement behavior.
+      const id = slug(form.elements.id.value);
+      if (id) return isPt
+        ? 'Criar “' + id + '” do zero? Se o item já existir com esse tipo, todos os seus arquivos e propriedades serão substituídos.'
+        : 'Create “' + id + '” from scratch? This will replace all files and properties of an existing item of the same type.';
+    }
+    return "";
+  }
+  document.addEventListener("submit", event => {
+    if (event.defaultPrevented) return;
+    const warning = replacementWarning(event.target);
+    if (warning && !window.confirm(warning)) event.preventDefault();
+  });
+  if (document.getElementById("sm-new-token")) {
+    document.querySelector("a.language")?.setAttribute("data-confirm", isPt
+      ? "Guarde o novo token antes de sair. Trocar de idioma agora?"
+      : "Save the new token before leaving. Switch languages now?");
+  }
 
   // Delegated copy token button.
   document.addEventListener("click", function (e) {
@@ -370,6 +421,7 @@
   }
 
   initSortableTables();
+  document.addEventListener("sm:history-updated", initSortableTables);
   syncSelection();
 
   // In-place AJAX submit for inline toggles/delivery/group/plan actions so scroll position stays put.

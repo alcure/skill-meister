@@ -12,6 +12,7 @@
   const stats = document.getElementById("sm-editor-stats");
   const unsaved = document.getElementById("sm-unsaved");
   const save = document.getElementById("sm-save");
+  const saveStatus = document.getElementById("sm-save-status");
   const tabList = document.getElementById("sm-editor-tabs");
   const editTab = document.getElementById("sm-tab-edit");
   const previewTab = document.getElementById("sm-tab-preview");
@@ -260,14 +261,66 @@
     }
   });
 
-  // Cover reloads and history as well as links. Saving and already confirmed
-  // destructive actions must not cause a second confirmation.
+  // Keep the working copy in the page while the server writes. A login redirect
+  // or failed response must never discard edits or count as a successful save.
+  editor.form.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (save.disabled) return;
+    save.disabled = true;
+    const submitted = editor.value;
+    try {
+      const response = await fetch(editor.form.action, {
+        method: "POST",
+        body: new URLSearchParams(new FormData(editor.form)),
+        signal: AbortSignal.timeout(30000),
+      });
+      const url = new URL(response.url);
+      if (url.pathname === "/login") {
+        const link = document.createElement("a");
+        link.href = "/login";
+        link.target = "_blank";
+        link.rel = "noopener";
+        link.textContent = isPt ? "Entrar em outra aba" : "Sign in in another tab";
+        saveStatus.replaceChildren(isPt
+          ? "Sessão expirada. Entre e tente salvar novamente."
+          : "Session expired. Sign in and try saving again.", link);
+        saveStatus.classList.add("notice-warn");
+        return;
+      }
+      if (!response.ok || url.searchParams.get("saved") !== "1") throw new Error();
+      const page = new DOMParser().parseFromString(await response.text(), "text/html");
+      const revisions = page.querySelector(".revision-history");
+      const file = page.querySelector('#sm-editor-form input[name="file"]');
+      if (!revisions || file?.value !== editor.form.elements.file.value ||
+          page.querySelector("#sm-editor")?.value !== submitted) throw new Error();
+
+      // Edits made during the request remain dirty and keep their navigation guard.
+      editor.defaultValue = submitted;
+      updateGutterAndStats();
+      document.querySelector(".revision-history").replaceWith(revisions);
+      document.dispatchEvent(new Event("sm:history-updated"));
+      saveStatus.classList.remove("notice-warn");
+      saveStatus.textContent = unsaved.hidden
+        ? (isPt ? "Arquivo salvo." : "File saved.")
+        : (isPt ? "Versão salva. Há novas alterações." : "Version saved. New edits are still unsaved.");
+    } catch {
+      saveStatus.classList.add("notice-warn");
+      saveStatus.textContent = isPt
+        ? "Não foi possível confirmar a gravação. Seu texto continua no editor."
+        : "Could not confirm the save. Your text is still in the editor.";
+    } finally {
+      save.disabled = false;
+      saveStatus.hidden = false;
+    }
+  });
+
+  // Cover reloads and history as well as links, without a second prompt after confirmation.
   function protectDraft(event) {
     event.preventDefault();
     event.returnValue = true;
   }
   document.addEventListener("submit", event => {
-    if (!event.defaultPrevented && (event.target === editor.form || event.submitter?.hasAttribute("data-confirm"))) {
+    if (!event.defaultPrevented && event.submitter?.hasAttribute("data-confirm")) {
       window.removeEventListener("beforeunload", protectDraft);
     }
   });
@@ -284,6 +337,7 @@
   sizes.observe(preview);
   document.fonts.ready.then(realign);
   editor.addEventListener("input", () => {
+    if (!saveStatus.classList.contains("notice-warn")) saveStatus.hidden = true;
     updateGutterAndStats();
     if (!timer) timer = setTimeout(refreshPreview, 80);
   });
