@@ -10,6 +10,7 @@ pub fn login_page(i18n: &I18n, error: Option<&str>) -> String {
     let lang = i18n.lang();
     let brand = esc(&i18n.t("app-name"));
     let title = esc(&i18n.t("label-sign-in"));
+    let preferences = preferences(lang);
     let hint = tr(
         lang,
         "Use your server’s API token to access your skills.",
@@ -46,6 +47,7 @@ pub fn login_page(i18n: &I18n, error: Option<&str>) -> String {
 </head>
 <body>
   <main class="login-shell">
+    <div class="access-preferences">{preferences}</div>
     <div class="brand">{BRAND_ICON_IMG}<span>{brand}</span></div>
     <h1>{title}</h1>
     <p class="login-hint muted">{hint}</p>
@@ -78,18 +80,20 @@ pub fn machines_page(
 ) -> String {
     let lang = i18n.lang();
     let title = i18n.t("nav-machines");
+    let token_title = tr(lang, "API tokens", "Tokens de API");
     let mut body = format!(
-        r#"<div class="page-head">
+        r##"<div class="page-head access-head">
   <div><h1>{}</h1><p>{}</p></div>
-  <a class="btn" href="/machines/recovery">{} {}</a>
-</div>"#,
+  <div class="row-actions"><a class="btn" href="#tokens-title">{token_title} {}</a>
+  <a class="btn btn-ghost" href="/machines/recovery">{}</a></div>
+</div>"##,
         esc(&title),
         tr(
             lang,
-            "Check connected devices and manage their access tokens.",
-            "Confira os dispositivos conectados e gerencie os tokens de acesso.",
+            "Last seen times are local.",
+            "Últimos acessos em horário local."
         ),
-        icon("settings"),
+        icon("chevron-down"),
         tr(lang, "Token recovery", "Recuperação de token"),
     );
     if let Some(token) = newly_minted {
@@ -121,13 +125,14 @@ pub fn machines_page(
     } else {
         let _ = write!(
             body,
-            r#"<div class="table-wrap"><table class="responsive access-machines" aria-label="{}">
-  <thead><tr><th>{}</th><th>{}</th><th>{}</th><th>Harnesses</th><th>{}</th><th>{}</th></tr></thead>
+            r#"<div class="table-wrap"><table class="responsive access-machines" data-order="4:desc" aria-label="{}">
+  <thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead>
   <tbody>"#,
             esc(&title),
             tr(lang, "Machine", "Máquina"),
             tr(lang, "OS", "Sistema"),
             tr(lang, "Revision", "Revisão"),
+            tr(lang, "Tools", "Ferramentas"),
             tr(lang, "Last seen", "Último acesso"),
             tr(lang, "Version", "Versão"),
         );
@@ -144,9 +149,10 @@ pub fn machines_page(
                 .collect::<Vec<_>>();
             let _ = write!(
                 body,
-                r#"<tr><td><strong>{}</strong></td><td>{os}</td><td>{}</td>
+                r#"<tr><td><strong>{}</strong><small class="compact-unit muted"> · {os} · v{}</small></td><td>{os}</td><td>{}</td>
   <td>{}</td><td data-sort-value="{}">{}</td><td>{}</td></tr>"#,
                 esc(&machine.machine_name),
+                esc(&machine.version),
                 machine.catalog_revision,
                 if harnesses.is_empty() {
                     tr(lang, "None", "Nenhum").to_owned()
@@ -161,7 +167,6 @@ pub fn machines_page(
         body.push_str("</tbody></table></div>");
     }
 
-    let token_title = tr(lang, "API tokens", "Tokens de API");
     let create = esc(&i18n.t("btn-create-token"));
     let label = tr(lang, "Label", "Rótulo");
     let role = tr(lang, "Role", "Perfil");
@@ -180,15 +185,21 @@ pub fn machines_page(
       <label class="field-label" for="token-label">{label}</label>
       <input class="mb-16" type="text" id="token-label" name="label" placeholder="{}" required autofocus>
       <label class="field-label" for="token-role">{role}</label>
-      <select id="token-role" name="role"><option value="client">{client}</option><option value="admin">{admin}</option></select>
+      <select id="token-role" name="role" aria-describedby="role-hint"><option value="client">{client}</option><option value="admin">{admin}</option></select>
+      <small class="muted" id="role-hint">{}</small>
       <div class="row-actions mt-24">
-        <button type="button" class="btn btn-ghost" data-close-dialog>{}</button>
+        <button type="button" class="btn" data-close-dialog>{}</button>
         <button type="submit" class="btn btn-primary">{create}</button>
       </div>
     </form>
   </dialog>"#,
         icon("plus"),
-        tr(lang, "Office laptop", "Notebook do escritório"),
+        tr(lang, "e.g. Office laptop", "Ex. notebook do escritório"),
+        tr(
+            lang,
+            "Client tokens connect devices. Administrators can also issue and revoke tokens.",
+            "O perfil Cliente conecta dispositivos. Administradores também podem emitir e revogar tokens."
+        ),
         tr(lang, "Cancel", "Cancelar"),
     );
     if tokens.is_empty() {
@@ -270,15 +281,25 @@ skill-meister sync --apply &amp;&amp; skill-meister hooks install &amp;&amp; ski
 }
 
 // Delivery acknowledgements can occur seconds apart.
-fn delivery_time(lang: Lang, timestamp: &str) -> String {
+fn delivery_time(lang: Lang, timestamp: &str, same_day_as: Option<&str>) -> String {
     let Ok(ts) = timestamp.parse::<jiff::Timestamp>() else {
         return esc(timestamp);
     };
-    let date = ts.strftime(tr(lang, "%b %-d, %Y", "%d/%m/%Y"));
+    let day = ts.strftime(tr(lang, "%b %-d, %Y", "%d/%m/%Y")).to_string();
+    let clock = ts.strftime("%H:%M:%S");
+    let same_day = same_day_as
+        .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+        .is_some_and(|other| {
+            other.as_second().div_euclid(86400) == ts.as_second().div_euclid(86400)
+        });
+    let display = if same_day {
+        clock.to_string()
+    } else {
+        format!("<span>{day}</span> <span>{clock}</span>")
+    };
     format!(
-        r#"<time datetime="{}"><span>{date}</span> <span>{}</span></time>"#,
-        esc(timestamp),
-        ts.strftime("%H:%M:%S")
+        r#"<time datetime="{}" title="{day} {clock} UTC">{display}</time>"#,
+        esc(timestamp)
     )
 }
 
@@ -293,15 +314,15 @@ pub(crate) fn delivery_page(
     let title = tr(lang, "Sync log", "Histórico de sincronização");
     let hint = tr(
         lang,
-        "First confirmed receipt of each revision per machine, in UTC.",
-        "Primeira confirmação de cada revisão por máquina, em UTC.",
+        "First receipt per machine, in UTC. Times without a date refer to the server date.",
+        "Primeiro recebimento por máquina, em UTC. Horas sem data usam o dia do servidor.",
     );
     let search = tr(lang, "Skill name", "Nome da skill");
     let mut body = format!(
         r#"<div class="page-head"><div><h1>{title}</h1><p>{hint}</p></div></div>
 <form class="controls-row access-filter" action="/sync-log" method="get" role="search">
   {}
-  <button class="btn btn-primary" type="submit">{}</button>"#,
+  <button class="btn" type="submit">{}</button>"#,
         search_box("skill", filter, search),
         tr(lang, "Filter", "Filtrar"),
     );
@@ -326,7 +347,7 @@ pub(crate) fn delivery_page(
     } else {
         let _ = write!(
             body,
-            r#"<div class="table-wrap"><table class="responsive access-log" aria-label="{title}">
+            r#"<div class="table-wrap"><table class="responsive access-log" data-order="1:desc" aria-label="{title}">
   <thead><tr><th>Skill</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead>
   <tbody>"#,
             tr(lang, "Server", "Servidor"),
@@ -356,21 +377,39 @@ pub(crate) fn delivery_page(
   <td data-sort-value="{}">{}</td>
   <td><div>{}<small class="muted">{}</small></div></td>
   <td>{mode}</td>
-  <td><div class="access-receipts">"#,
+  <td data-sort-value="{}">"#,
                 esc(&row.skill),
                 esc(&row.seen),
-                delivery_time(lang, &row.seen),
+                delivery_time(lang, &row.seen, None),
                 esc(&row.source),
-                delivery_time(lang, &row.changed),
+                delivery_time(lang, &row.changed, Some(&row.seen)),
+                row.machines
+                    .iter()
+                    .filter(|(_, stamp)| stamp.is_none())
+                    .count(),
             );
+            let all_received =
+                !row.machines.is_empty() && row.machines.iter().all(|(_, stamp)| stamp.is_some());
+            if all_received {
+                let count = row.machines.len();
+                let summary = match lang {
+                    Lang::PtBr => format!("{count} de {count} com confirmação"),
+                    Lang::En => format!("{count} of {count} confirmed"),
+                };
+                let _ = write!(
+                    body,
+                    r#"<details class="receipt-details"><summary>{summary}</summary>"#
+                );
+            }
+            body.push_str(r#"<div class="access-receipts">"#);
             if row.machines.is_empty() {
                 body.push_str(tr(lang, "No machines", "Sem máquinas"));
             }
             for (name, at) in &row.machines {
                 let (state, timestamp) = match at {
-                    Some(value) => ("state-active", delivery_time(lang, value)),
+                    Some(value) => ("state-active", delivery_time(lang, value, Some(&row.seen))),
                     None => (
-                        "state-disabled",
+                        "state-warn",
                         tr(lang, "Unconfirmed", "Sem confirmação").to_owned(),
                     ),
                 };
@@ -380,7 +419,11 @@ pub(crate) fn delivery_page(
                     esc(name),
                 );
             }
-            body.push_str("</div></td></tr>");
+            body.push_str("</div>");
+            if all_received {
+                body.push_str("</details>");
+            }
+            body.push_str("</td></tr>");
         }
         body.push_str("</tbody></table></div>");
     }
@@ -436,6 +479,92 @@ fn revisions(summary: &str) -> Option<(u64, u64)> {
     ))
 }
 
+// Incoming snippets may omit file labels. Never guess a local/remote direction
+// from a plus or minus sign. The original is available even when a summary parses.
+fn diff_preview(lang: Lang, diff: &str) -> String {
+    if diff.is_empty() {
+        return format!(
+            r#"<p class="muted">{}</p>"#,
+            tr(lang, "No preview available.", "Prévia indisponível.")
+        );
+    }
+    let mut preview = String::new();
+    let mut has_changes = false;
+    let mut sides = ("", "");
+    for line in diff.lines() {
+        if let Some(header) = line.strip_prefix("@@ -")
+            && let Some((before, after)) = header.split_once(" +")
+            && let Some(start) = before
+                .split(',')
+                .next()
+                .and_then(|x| x.parse::<usize>().ok())
+            && let Some(end) = after
+                .split([',', ' '])
+                .next()
+                .and_then(|x| x.parse::<usize>().ok())
+        {
+            let context = if start == end {
+                start.to_string()
+            } else {
+                format!("{start} → {end}")
+            };
+            let _ = write!(
+                preview,
+                r#"<span class="diff-meta">{} {context}</span>"#,
+                tr(lang, "Line", "Linha")
+            );
+            continue;
+        }
+        if let Some(file) = line.strip_prefix("--- ") {
+            sides.0 = file;
+            continue;
+        }
+        if let Some(file) = line.strip_prefix("+++ ") {
+            sides.1 = file;
+            continue;
+        }
+        let (class, label) = if line.starts_with('-') {
+            ("diff-remove", tr(lang, "Removed", "Removido"))
+        } else if line.starts_with('+') {
+            ("diff-add", tr(lang, "Added", "Adicionado"))
+        } else {
+            let _ = write!(
+                preview,
+                r#"<span class="diff-context">{}</span>"#,
+                esc(line)
+            );
+            continue;
+        };
+        has_changes = true;
+        let _ = write!(
+            preview,
+            r#"<span class="{class}"><strong>{label}</strong><code>{}</code></span>"#,
+            esc(line)
+        );
+    }
+    let sources = if !has_changes {
+        String::new()
+    } else if sides.0.is_empty() || sides.1.is_empty() {
+        let note = tr(
+            lang,
+            "This excerpt does not identify which side is local. Check the revision IDs before choosing.",
+            "O trecho não identifica qual lado é o local. Confira as versões antes de escolher.",
+        );
+        format!(r#"<p class="diff-note notice notice-warn">{note}</p>"#)
+    } else {
+        format!(
+            r#"<p class="diff-note">− {} · + {}</p>"#,
+            esc(sides.0),
+            esc(sides.1)
+        )
+    };
+    let raw = tr(lang, "View original comparison", "Ver comparação original");
+    format!(
+        r#"<div class="diff-box">{preview}</div>{sources}<details class="original-diff"><summary>{raw}</summary><pre>{}</pre></details>"#,
+        esc(diff)
+    )
+}
+
 /// Conflict and drift resolution. Retain the original markers and whitespace
 /// so the diff remains legible without styling and can be copied as plain text.
 #[must_use]
@@ -465,11 +594,12 @@ pub fn conflicts_page(i18n: &I18n, conflicts: &[ConflictRecord]) -> String {
             r#"<article class="access-conflict">
   <header class="access-heading">
     <h2><span class="muted">{} / </span>{}</h2>
-    <small class="muted">{kind} · {}</small>
+    <small class="muted">{kind} · {} {}</small>
   </header>"#,
             esc(conflict.artifact_kind.as_str()),
             esc(&conflict.artifact_id),
             local_date(lang, &conflict.created_at),
+            tr(lang, "local time", "hora local"),
         );
         let versions = revisions(&conflict.diff_text);
         body.push_str(r#"<div class="conflict-versions">"#);
@@ -494,45 +624,28 @@ pub fn conflicts_page(i18n: &I18n, conflicts: &[ConflictRecord]) -> String {
         }
         body.push_str("</div>");
         if versions.is_none() {
-            body.push_str(r#"<div class="diff-box">"#);
-            if conflict.diff_text.is_empty() {
-                let _ = write!(
-                    body,
-                    r#"<span class="diff-meta">{}</span>"#,
-                    tr(lang, "No preview available.", "Prévia indisponível."),
-                );
-            }
-            for line in conflict.diff_text.split_inclusive('\n') {
-                let class = if line.starts_with("@@")
-                    || line.starts_with("--- ")
-                    || line.starts_with("+++ ")
-                {
-                    "diff-meta"
-                } else if line.starts_with('+') {
-                    "diff-add"
-                } else if line.starts_with('-') {
-                    "diff-remove"
-                } else {
-                    "diff-context"
-                };
-                let _ = write!(body, r#"<span class="{class}">{}</span>"#, esc(line));
-            }
-            body.push_str("</div>");
+            body.push_str(&diff_preview(lang, &conflict.diff_text));
+        } else {
+            let _ = write!(
+                body,
+                r#"<details class="original-diff"><summary>{}</summary><pre>{}</pre></details>"#,
+                tr(lang, "View original record", "Ver registro original"),
+                esc(&conflict.diff_text)
+            );
         }
         body.push_str(r#"<div class="row-actions">"#);
         let id = url_part(&conflict.id);
-        for (action, key, class) in [
-            ("keep_local", "btn-keep-local", "btn"),
-            ("accept_remote", "btn-accept-remote", "btn"),
-            ("dismiss", "btn-dismiss", "btn btn-ghost"),
+        for (action, label) in [
+            ("keep_local", tr(lang, "Keep local", "Manter local")),
+            ("accept_remote", tr(lang, "Keep remote", "Manter remota")),
+            ("dismiss", tr(lang, "Dismiss", "Ignorar")),
         ] {
             let _ = write!(
                 body,
                 r#"<form class="inline-form" method="post" action="/conflicts/{id}/resolve">
   <input type="hidden" name="resolution" value="{action}">
-  <button class="{class}" type="submit">{}</button>
+  <button class="btn" type="submit">{label}</button>
 </form>"#,
-                esc(&i18n.t(key)),
             );
         }
         body.push_str("</div></article>");
@@ -542,7 +655,34 @@ pub fn conflicts_page(i18n: &I18n, conflicts: &[ConflictRecord]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::revisions;
+    use super::{Lang, delivery_time, diff_preview, revisions};
+
+    #[test]
+    fn conflict_previews_keep_raw_text_and_do_not_assume_a_direction() {
+        let html = diff_preview(Lang::PtBr, "@@ -3,1 +3,1 @@\n- Antigo\n+ <agora>");
+        assert!(html.contains("Linha 3") && html.contains("não identifica"));
+        assert!(html.contains("&lt;agora&gt;") && !html.contains("<agora>"));
+        let labelled = diff_preview(Lang::En, "--- server\n+++ client\n-x\n+y");
+        assert!(labelled.contains("− server · + client"));
+    }
+
+    #[test]
+    fn same_day_receipts_keep_the_full_utc_date_available() {
+        let html = delivery_time(
+            Lang::PtBr,
+            "2026-12-30T01:03:00Z",
+            Some("2026-12-30T01:02:00Z"),
+        );
+        assert!(html.contains("30/12/2026 01:03:00 UTC") && html.contains(">01:03:00</time>"));
+        assert!(
+            delivery_time(
+                Lang::PtBr,
+                "2026-12-30T01:03:00Z",
+                Some("2026-12-29T01:02:00Z")
+            )
+            .contains("<span>30/12/2026</span>")
+        );
+    }
 
     #[test]
     fn sync_summaries_keep_the_direction_of_each_revision() {

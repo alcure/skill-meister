@@ -1,7 +1,7 @@
 //! Web enrollment and recovery for the administrator's own bearer token.
 
 use super::*;
-use crate::views::{esc, tr};
+use crate::views::{esc, preferences, tr};
 
 pub(super) fn admin(
     state: &AppState,
@@ -72,8 +72,8 @@ fn fields(lang: Lang, confirm: bool) -> String {
     } else {
         let text = tr(
             lang,
-            "Issuing a new token invalidates the previous one for every session and client using it.",
-            "Ao emitir um novo token, o anterior perde a validade em todas as sessões e clientes que o utilizam.",
+            "A new token invalidates the previous one in all sessions and clients.",
+            "O novo token invalida o anterior em todas as sessões e clientes.",
         );
         (
             tr(lang, "Issue new token", "Emitir novo token"),
@@ -84,7 +84,7 @@ fn fields(lang: Lang, confirm: bool) -> String {
         r#"<form method="post" action="{action}" autocomplete="off">
   <div>
     <label class="field-label" for="key">{label}</label>
-    <input id="key" name="key" type="password" required maxlength="64" autocomplete="off">
+    <input id="key" name="key" type="password" required autofocus maxlength="64" autocomplete="off">
   </div>
   <div>
     <label class="field-label" for="code">{otp}</label>
@@ -114,6 +114,7 @@ pub(super) async fn settings(
     let user = admin(&s, &h)?;
     let i = i18n_for(&s, &h);
     let l = i.lang();
+    let preferences = preferences(l);
     let active = s
         .store
         .has_recovery(&user.id)
@@ -128,13 +129,15 @@ pub(super) async fn settings(
             &i,
             tr(l, "Recovery is active", "Recuperação ativa"),
             machines_link(l),
-            format!(r#"<p class="login-hint muted">{status}</p>"#),
+            format!(
+                r#"<div class="access-preferences">{preferences}</div><p class="login-hint muted">{status}</p>"#
+            ),
         ));
     }
     let status = tr(
         l,
-        "Confirm your token to connect an authenticator. Then save your recovery key separately in a password manager.",
-        "Confirme o token para vincular o autenticador. Depois, guarde a chave de recuperação separadamente no gerenciador de senhas.",
+        "Confirm your admin token to link your authenticator.",
+        "Confirme seu token para vincular um autenticador.",
     );
     let label = tr(l, "Current admin token", "Token de administrador atual");
     let button = tr(l, "Set up authenticator", "Configurar autenticador");
@@ -143,11 +146,11 @@ pub(super) async fn settings(
         tr(l, "Set up recovery", "Ativar recuperação"),
         machines_link(l),
         format!(
-            r#"<p class="login-hint muted">{status}</p>
+            r#"<div class="access-preferences">{preferences}</div><p class="login-hint muted">{status}</p>
 <form method="post" action="/machines/recovery">
   <div>
     <label for="token" class="field-label">{label}</label>
-    <input id="token" type="password" name="token" autocomplete="current-password" required>
+    <input id="token" type="password" name="token" autocomplete="current-password" required autofocus>
   </div>
   <button type="submit" class="btn btn-primary">{button}</button>
 </form>"#
@@ -199,8 +202,8 @@ pub(super) async fn begin(
     let manual = tr(l, "Enter manually", "Configurar manualmente");
     let save = tr(
         l,
-        "Save this recovery key separately. It will only be shown once.",
-        "Guarde esta chave de recuperação separadamente. Ela só será exibida uma vez.",
+        "Save the recovery key separately in your password manager. It will only be shown once.",
+        "Guarde a chave de recuperação separadamente no gerenciador de senhas. Ela só será exibida uma vez.",
     );
     let confirm = tr(
         l,
@@ -279,6 +282,7 @@ pub(super) async fn confirm(
 pub(super) async fn form(State(s): State<AppState>, h: HeaderMap) -> Response {
     let i = i18n_for(&s, &h);
     let l = i.lang();
+    let preferences = preferences(l);
     let text = tr(
         l,
         "Use your saved key and authenticator to replace the admin token.",
@@ -294,7 +298,7 @@ pub(super) async fn form(State(s): State<AppState>, h: HeaderMap) -> Response {
         tr(l, "Recover access", "Recuperar acesso"),
         login_link(l),
         format!(
-            r#"<p class="login-hint muted">{text}</p>{}<p class="login-help muted">{help}</p>"#,
+            r#"<div class="access-preferences">{preferences}</div><p class="login-hint muted">{text}</p>{}<p class="login-help muted">{help}</p>"#,
             fields(l, false),
         ),
     )

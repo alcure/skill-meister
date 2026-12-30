@@ -9,6 +9,13 @@
   padding-block: clamp(32px, 6vh, 64px) clamp(48px, 14vh, 128px);
   overflow-wrap: anywhere;
 }
+.access-preferences {
+  display: flex; align-items: center; gap: 4px;
+  position: absolute; top: 12px; right: var(--gutter);
+}
+.access-preferences span { display: none; }
+.access-preferences :is(.language,.icon-btn) { min-width: 44px; min-height: 44px; }
+.login-shell:has(.access-preferences) { padding-top: max(68px, 6vh); }
 .login-shell .brand {
   align-self: center;
   gap: 10px;
@@ -29,11 +36,11 @@
 }
 .login-shell form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
 .login-shell input:is([type=password], [type=text]) { min-height: 44px; }
-.login-shell #code { letter-spacing: .18em; font-variant-numeric: tabular-nums; }
+.login-shell #code { font-family: var(--mono); letter-spacing: .18em; font-variant-numeric: tabular-nums; }
 .login-shell .check-inline { font-size: var(--text-sm); }
 .login-shell .btn-primary { width: 100%; min-height: 44px; font-size: var(--text-body); }
 .login-shell .notice { display: block; text-wrap: pretty; }
-.login-shell form .notice { margin: 0; font-size: var(--text-sm); }
+.login-shell form .notice { margin: 0; font-size: var(--text-sm); border-left: 3px solid var(--warn); }
 .login-shell .login-help { margin: 16px auto 0; text-align: center; text-wrap: balance; font-size: var(--text-sm); }
 .login-shell .login-link {
   display: inline-flex;
@@ -73,11 +80,15 @@
 }
 .access-heading h2 { min-width: 0; margin: 0; }
 .access-empty { padding-block: 24px; border-block: 1px solid var(--border); max-width: none; }
-.access-tokens { margin-block: 36px 24px; }
+.access-tokens { margin: 36px 0 0; }
 .access-tokens dialog { width: min(420px, 100vw - 32px); }
 .access-tokens dialog .row-actions { justify-content: end; }
 .access-minted { flex-wrap: wrap; }
 .access-minted code { display: block; margin-top: 4px; overflow-wrap: anywhere; user-select: all; }
+.access-install { border-top: 1px solid var(--border); padding-top: 12px; }
+.access-tokens tbody tr:last-child { border-bottom: 0; }
+.access-tokens dialog::backdrop { background: light-dark(#0a171675, #030605b8); }
+#role-hint { display: block; margin-top: 8px; }
 .access-install summary {
   display: inline-flex;
   align-items: center;
@@ -107,35 +118,65 @@
 }
 .access-receipts .state-dot { color: var(--text); text-align: start; }
 .access-receipts .state-active::before { background: var(--accent); }
-.access-receipts .state-disabled::before { border-color: var(--muted); }
+.access-receipts .state-warn::before { background: var(--warn); }
+.access-receipts .state-warn + small { color: var(--warn); font-weight: 600; }
+.access-receipts .state-dot::before { box-sizing: border-box; }
+.receipt-details summary { font-size: var(--text-sm); cursor: pointer; color: var(--accent); font-weight: 550; padding-block: 6px; }
+.receipt-details[open] summary { margin-bottom: 6px; }
+.access-log :is(td,th) { vertical-align: top; font-size: var(--text-sm); }
+.access-log td { padding-block: 14px; }
+.access-log td:first-child strong { font-size: var(--text-body); }
+.access-log td > time { color: var(--muted); }
+.access-log td:last-child { padding-top: 12px; }
 .access-receipts small { text-align: end; }
 
 /* Diff markers remain visible independent of the theme and line colors. */
 .access-conflict { padding-block: 20px 28px; border-top: 1px solid var(--border); }
+.access-conflict .access-heading { justify-content: flex-start; gap: 4px 20px; }
 .access-conflict h2 span { font-weight: 500; }
 .conflict-versions { display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: var(--text-sm); }
 .conflict-versions:not(:empty) { margin-bottom: 12px; }
 .conflict-versions code { color: var(--muted); margin-left: 4px; }
-.access-conflict .row-actions { margin-top: 16px; }
-.access-conflict .diff-box {
+.diff-box, .original-diff pre {
   background: var(--surface-subtle);
   border-radius: var(--radius);
-  font: var(--text-sm)/1.65 var(--mono);
+  font: var(--text-sm)/1.6 var(--mono);
   overflow-wrap: anywhere;
   white-space: pre-wrap;
   tab-size: 4;
-  padding-block: 8px;
 }
-.access-conflict .diff-box > span { display: block; padding: 4px 16px; }
-.access-conflict .diff-meta { color: var(--muted); }
-.access-conflict .diff-add { color: var(--accent); background: var(--accent-soft); }
-.access-conflict .diff-remove { color: var(--danger); background: var(--danger-soft); }
+.original-diff pre { padding: 12px 16px; }
+.diff-box > span { display: block; padding: 10px 16px; }
+.diff-box .diff-meta { color: var(--muted); font-family: var(--sans); }
+.diff-box :is(.diff-add,.diff-remove) { display: grid; grid-template-columns: 100px minmax(0,1fr); gap: 8px; }
+.diff-box strong { font-family: var(--sans); }
+.diff-box .diff-remove { background: var(--surface-subtle); }
+.diff-box .diff-add { background: var(--accent-soft); border-radius: 0 0 var(--radius) var(--radius); }
+.diff-note { color: var(--muted); font-size: var(--text-sm); margin: 12px 0 0; max-width: 72ch; }
+.original-diff summary { padding-block: 10px; font-weight: 550; font-size: var(--text-sm); color: var(--muted); }
+.access-conflict .row-actions { margin-top: 8px; }
+:is(.original-diff, .receipt-details) > summary {
+  display: inline-flex; align-items: center; gap: 8px; min-height: 36px;
+  list-style: none; font-size: var(--text-sm); font-weight: 550;
+}
+:is(.original-diff, .receipt-details) > summary::-webkit-details-marker { display: none; }
+:is(.original-diff, .receipt-details) > summary::before {
+  content: ""; width: 6px; height: 6px; margin-inline: 2px; flex: none;
+  border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg);
+}
+:is(.original-diff, .receipt-details)[open] > summary::before { transform: rotate(45deg); }
+.access-tokens [name=label]:focus-visible,
+.login-shell input:focus-visible { outline-offset: -1px; }
+@media (pointer: coarse) {
+  :is(.original-diff, .receipt-details) > summary { min-height: 44px; }
+}
 
 @media (min-width: 721px) {
   .access-machines, .access-token-list, .access-log { table-layout: fixed; }
   .access-machines th:nth-child(2), .access-machines th:nth-child(3) { width: 12%; }
   .access-machines th:nth-child(4) { width: 30%; }
   .access-machines th:last-child { width: 11%; }
+  .access-machines :is(th,td):last-child { text-align: right; }
   .access-token-list th:last-child { width: 84px; }
   .access-log th:first-child { width: 20%; }
   .access-log th:nth-child(4) { width: 14%; }
@@ -144,9 +185,12 @@
 @media (min-width: 721px) and (max-width: 990px) {
   :is(.access-machines, .access-token-list, .access-log) :is(th, td) { padding-inline: 6px; font-size: var(--text-sm); }
   .access-machines th:nth-child(4) { width: 24%; }
-  .access-log th:last-child { width: 27%; }
-  .access-receipts > div { grid-template-columns: 1fr; gap: 0; }
-  .access-receipts small { padding-inline-start: 15px; text-align: start; }
+  :is(.access-machines,.access-token-list,.access-log) :is(th,td):first-child { padding-left: 0; }
+  :is(.access-machines,.access-token-list,.access-log) :is(th,td):last-child { padding-right: 0; }
+  .access-log th:first-child { width: 20%; }
+  .access-log th:nth-child(2) { width: 17%; }
+  .access-log th:nth-child(3) { width: 18%; }
+  .access-log th:last-child { width: 31%; }
 }
 @media (max-width: 720px) {
   .login-shell { padding-block: 32px 64px; }
@@ -159,6 +203,20 @@
   .access-log tbody td:first-child small { flex: none; max-width: 50%; text-align: end; }
   .access-log tbody td:last-child { display: block; text-align: start; }
   .access-log tbody td:last-child::before { display: block; margin-bottom: 4px; }
-  .access-conflict .row-actions .btn { padding-inline: 12px; }
   .access-conflict .diff-box > span { padding-inline: 12px; }
+  .access-head { margin-bottom: 16px; }
+  .access-head .row-actions { gap: 4px; }
+  .access-head .btn { padding-inline: 10px; }
+  .access-machines tbody td:nth-child(2), .access-machines tbody td:nth-child(6) { display: none; }
+  .access-machines tbody td:first-child small { font-weight: 400; }
+  .access-machines tbody tr { padding-block: 12px; gap: 4px; }
+  .access-log .receipt-details summary { padding-block: 10px; }
+  .access-log td:last-child { padding-top: 0; }
+  body:is([data-page=machines],[data-page=sync-log]) .mobile-sort select {
+    border: 1px solid var(--border); field-sizing: content; padding-inline: 12px 32px;
+    background-position: right 10px center;
+  }
+  .access-conflict .row-actions { gap: 8px; }
+  .access-conflict .row-actions .btn { padding-inline: 10px; }
+  .diff-box :is(.diff-add,.diff-remove) { grid-template-columns: 86px minmax(0,1fr); }
 }

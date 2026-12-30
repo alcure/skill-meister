@@ -257,14 +257,24 @@ fn search_box(name: &str, query: &str, label: &str) -> String {
     )
 }
 
-/// Shared navigation. Every destination remains a real link, including on small screens.
-#[must_use]
-pub fn layout(i18n: &I18n, active: &str, title: &str, body: &str) -> String {
-    let lang = i18n.lang();
+pub(crate) fn preferences(lang: Lang) -> String {
     let (other_code, other_name, language) = match lang {
         Lang::En => ("pt-BR", "PT-BR", "Português do Brasil"),
         Lang::PtBr => ("en", "EN", "English"),
     };
+    let theme = tr(lang, "Toggle theme", "Alternar tema");
+    format!(
+        r#"<button id="sm-theme-toggle" class="icon-btn" type="button" aria-label="{theme}" title="{theme}">{}{}<span>{theme}</span></button>
+          <a class="language" href="/lang/{other_code}" lang="{other_code}" hreflang="{other_code}" title="{language}" aria-label="{language}">{other_name}</a>"#,
+        icon("moon"),
+        icon("sun")
+    )
+}
+
+/// Shared navigation. Every destination remains a real link, including on small screens.
+#[must_use]
+pub fn layout(i18n: &I18n, active: &str, title: &str, body: &str) -> String {
+    let lang = i18n.lang();
     let nav_link = |key: &str| {
         let label = if key == "sync-log" {
             tr(lang, "Sync log", "Histórico de sincronização").to_owned()
@@ -303,7 +313,7 @@ pub fn layout(i18n: &I18n, active: &str, title: &str, body: &str) -> String {
     let brand = esc(&i18n.t("app-name"));
     let back = tr(lang, "Back", "Voltar");
     let forward = tr(lang, "Forward", "Avançar");
-    let theme = tr(lang, "Toggle theme", "Alternar tema");
+    let preferences = preferences(lang);
     let logout = esc(&i18n.t("nav-logout"));
     format!(
         r##"<!doctype html>
@@ -329,8 +339,7 @@ pub fn layout(i18n: &I18n, active: &str, title: &str, body: &str) -> String {
       <div id="sm-nav">
         <nav class="nav" aria-label="{}">{primary}{manage}{system}</nav>
         <div class="nav-tools">
-          <button id="sm-theme-toggle" class="icon-btn" type="button" aria-label="{theme}" title="{theme}">{}{}<span>{theme}</span></button>
-          <a class="language" href="/lang/{other_code}" lang="{other_code}" hreflang="{other_code}" title="{language}" aria-label="{language}">{other_name}</a>
+          {preferences}
           <form method="post" action="/logout"><button class="icon-btn" type="submit" aria-label="{logout}" title="{logout}">{}<span>{logout}</span></button></form>
         </div>
       </div>
@@ -349,8 +358,6 @@ pub fn layout(i18n: &I18n, active: &str, title: &str, body: &str) -> String {
         icon("menu"),
         icon("close"),
         tr(lang, "Main navigation", "Navegação principal"),
-        icon("moon"),
-        icon("sun"),
         icon("logout")
     )
 }
